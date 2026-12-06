@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -92,6 +93,7 @@ static void *test_realloc(void *ptr, size_t size)
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#undef realloc
 
 /* ---------- In-Memory Mock BPF Map Engine ---------- */
 enum mock_map_id {
@@ -565,6 +567,25 @@ static void test_qname_hashing(void)
     assert(xdns_parse_qname_hashes(bad_nul, bad_nul + 20, 12,
                                    &h_full, &h_sub3, &h_sub2, &h_sub1, &qtype_off) == 0);
 
+    /* 6. Negative lookalike-domain suffix isolation (github.com must NOT match raw.githubusercontent.com) */
+    __u64 gh_hash = xdns_hash_domain("github.com");
+    const char *non_github[] = {
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "mygithub.com",
+        "evil-github.com",
+    };
+    for (size_t i = 0; i < sizeof(non_github) / sizeof(non_github[0]); i++) {
+        memset(pkt, 0, sizeof(pkt));
+        wlen = encode_wire_name(non_github[i], pkt + 12, sizeof(pkt) - 12);
+        assert(xdns_parse_qname_hashes(pkt, pkt + 12 + wlen, 12,
+                                       &h_full, &h_sub3, &h_sub2, &h_sub1, &qtype_off) == 1);
+        assert(h_full != gh_hash);
+        assert(h_sub3 != gh_hash);
+        assert(h_sub2 != gh_hash);
+        assert(h_sub1 != gh_hash);
+    }
+
     printf("[PASS] test_qname_hashing\n");
 }
 
@@ -978,6 +999,800 @@ static void test_realloc_percpu_and_loop_cap(void)
     printf("[PASS] test_realloc_percpu_and_loop_cap\n");
 }
 
+/* ---------- Test 5: Userspace Mock-BPF Packet, NAT, Session & Connect4 Harness ---------- */
+#define XDNS_USERSPACE_BPF_TEST 1
+#define __uint(name, val) int (*name)[val]
+#define __type(name, val) __typeof__(val) *name
+#define SEC(name) __attribute__((unused))
+#ifndef __always_inline
+#define __always_inline inline __attribute__((always_inline))
+#endif
+#ifndef __noinline
+#define __noinline __attribute__((noinline))
+#endif
+#define bpf_htons(x) htons(x)
+#define bpf_ntohs(x) ntohs(x)
+#define bpf_htonl(x) htonl(x)
+#define bpf_ntohl(x) ntohl(x)
+
+struct mock_btf_entry {
+    const void *map_ptr;
+    size_t key_size;
+    size_t val_size;
+    unsigned char *key;
+    unsigned char *val;
+    struct mock_btf_entry *next;
+};
+
+struct mock_btf_array {
+    const void *map_ptr;
+    uint32_t max_entries;
+    size_t val_size;
+    unsigned char *slots;
+    struct mock_btf_array *next;
+};
+
+#define MOCK_BTF_BUCKETS 1024
+static struct mock_btf_entry *g_btf_buckets[MOCK_BTF_BUCKETS];
+static struct mock_btf_array *g_btf_arrays = NULL;
+static __u64 g_mock_ktime_ns = 10000000000ULL;
+static __u32 g_mock_prandom_u32 = 12345U;
+static __u64 g_mock_socket_cookie = 0xCAFEBABE0001ULL;
+
+static unsigned char *g_skb_buf_a = NULL;
+static unsigned char *g_skb_buf_b = NULL;
+static unsigned char *g_skb_backing = NULL;
+static __u32 g_skb_backing_len = 0;
+static int g_skb_pull_count = 0;
+static int g_skb_pull_fail = 0;
+
+struct mock_csum_call {
+    __u32 offset;
+    __u64 from;
+    __u64 to;
+    __u64 flags;
+};
+
+#define MAX_CSUM_CALLS 64
+static struct mock_csum_call g_l3_csum_calls[MAX_CSUM_CALLS];
+static int g_l3_csum_count = 0;
+static struct mock_csum_call g_l4_csum_calls[MAX_CSUM_CALLS];
+static int g_l4_csum_count = 0;
+
+static size_t mock_btf_bucket_idx(const void *map_ptr, const void *key, size_t key_size)
+{
+    uint64_t h = (uintptr_t)map_ptr * 11400714819323198485ULL;
+    const unsigned char *p = (const unsigned char *)key;
+    for (size_t i = 0; i < key_size; i++)
+        h = (h ^ p[i]) * 1099511628211ULL;
+    return (size_t)(h % MOCK_BTF_BUCKETS);
+}
+
+static void mock_btf_reset(void)
+{
+    for (size_t i = 0; i < MOCK_BTF_BUCKETS; i++) {
+        struct mock_btf_entry *e = g_btf_buckets[i];
+        while (e) {
+            struct mock_btf_entry *nx = e->next;
+            free(e->key);
+            free(e->val);
+            free(e);
+            e = nx;
+        }
+        g_btf_buckets[i] = NULL;
+    }
+    struct mock_btf_array *a = g_btf_arrays;
+    while (a) {
+        struct mock_btf_array *nx = a->next;
+        free(a->slots);
+        free(a);
+        a = nx;
+    }
+    g_btf_arrays = NULL;
+    g_l3_csum_count = 0;
+    g_l4_csum_count = 0;
+    g_skb_pull_count = 0;
+    g_skb_pull_fail = 0;
+    g_skb_backing = NULL;
+    g_skb_backing_len = 0;
+}
+
+static struct mock_btf_array *mock_btf_get_array(const void *map_ptr, uint32_t max_entries, size_t val_size)
+{
+    for (struct mock_btf_array *a = g_btf_arrays; a; a = a->next) {
+        if (a->map_ptr == map_ptr)
+            return a;
+    }
+    struct mock_btf_array *a = calloc(1, sizeof(*a));
+    assert(a != NULL);
+    a->map_ptr = map_ptr;
+    a->max_entries = max_entries;
+    a->val_size = val_size;
+    a->slots = calloc(max_entries ? max_entries : 1, val_size);
+    assert(a->slots != NULL);
+    a->next = g_btf_arrays;
+    g_btf_arrays = a;
+    return a;
+}
+
+static int mock_lpm_prefix_match(const unsigned char *stored_data, uint32_t stored_plen,
+                                 const unsigned char *query_data, uint32_t query_plen,
+                                 size_t addr_bytes)
+{
+    if (stored_plen > query_plen || stored_plen > addr_bytes * 8U)
+        return 0;
+    uint32_t full_bytes = stored_plen / 8U;
+    uint32_t rem_bits = stored_plen % 8U;
+    if (full_bytes > 0 && memcmp(stored_data, query_data, full_bytes) != 0)
+        return 0;
+    if (rem_bits > 0) {
+        unsigned char mask = (unsigned char)(0xFFU << (8U - rem_bits));
+        if ((stored_data[full_bytes] & mask) != (query_data[full_bytes] & mask))
+            return 0;
+    }
+    return 1;
+}
+
+static void *mock_btf_map_lookup(const void *map_ptr, int map_type, uint32_t max_entries,
+                                 size_t key_size, size_t val_size, const void *key)
+{
+    if (map_type == BPF_MAP_TYPE_ARRAY || map_type == BPF_MAP_TYPE_PERCPU_ARRAY) {
+        uint32_t idx = *(const uint32_t *)key;
+        if (idx >= max_entries)
+            return NULL;
+        struct mock_btf_array *a = mock_btf_get_array(map_ptr, max_entries, val_size);
+        return a->slots + ((size_t)idx * val_size);
+    }
+
+    if (map_type == BPF_MAP_TYPE_LPM_TRIE) {
+        assert(key_size > 4);
+        uint32_t q_plen = *(const uint32_t *)key;
+        const unsigned char *q_data = (const unsigned char *)key + 4;
+        struct mock_btf_entry *best = NULL;
+        uint32_t best_plen = 0;
+        for (size_t b = 0; b < MOCK_BTF_BUCKETS; b++) {
+            for (struct mock_btf_entry *e = g_btf_buckets[b]; e; e = e->next) {
+                if (e->map_ptr != map_ptr)
+                    continue;
+                uint32_t e_plen = *(const uint32_t *)e->key;
+                const unsigned char *e_data = e->key + 4;
+                if (mock_lpm_prefix_match(e_data, e_plen, q_data, q_plen, key_size - 4)) {
+                    if (!best || e_plen >= best_plen) {
+                        best = e;
+                        best_plen = e_plen;
+                    }
+                }
+            }
+        }
+        return best ? best->val : NULL;
+    }
+
+    size_t b = mock_btf_bucket_idx(map_ptr, key, key_size);
+    for (struct mock_btf_entry *e = g_btf_buckets[b]; e; e = e->next) {
+        if (e->map_ptr == map_ptr && e->key_size == key_size &&
+            memcmp(e->key, key, key_size) == 0)
+            return e->val;
+    }
+    return NULL;
+}
+
+static long mock_btf_map_update(const void *map_ptr, int map_type, uint32_t max_entries,
+                                size_t key_size, size_t val_size,
+                                const void *key, const void *val, __u64 flags)
+{
+    if (map_type == BPF_MAP_TYPE_ARRAY || map_type == BPF_MAP_TYPE_PERCPU_ARRAY) {
+        uint32_t idx = *(const uint32_t *)key;
+        if (idx >= max_entries)
+            return -EINVAL;
+        struct mock_btf_array *a = mock_btf_get_array(map_ptr, max_entries, val_size);
+        memcpy(a->slots + ((size_t)idx * val_size), val, val_size);
+        return 0;
+    }
+
+    size_t b = mock_btf_bucket_idx(map_ptr, key, key_size);
+    for (struct mock_btf_entry *e = g_btf_buckets[b]; e; e = e->next) {
+        if (e->map_ptr == map_ptr && e->key_size == key_size &&
+            memcmp(e->key, key, key_size) == 0) {
+            if (flags == BPF_NOEXIST)
+                return -EEXIST;
+            memcpy(e->val, val, val_size);
+            return 0;
+        }
+    }
+    if (flags == BPF_EXIST)
+        return -ENOENT;
+
+    struct mock_btf_entry *ne = calloc(1, sizeof(*ne));
+    assert(ne != NULL);
+    ne->map_ptr = map_ptr;
+    ne->key_size = key_size;
+    ne->val_size = val_size;
+    ne->key = malloc(key_size);
+    ne->val = malloc(val_size);
+    assert(ne->key != NULL && ne->val != NULL);
+    memcpy(ne->key, key, key_size);
+    memcpy(ne->val, val, val_size);
+    ne->next = g_btf_buckets[b];
+    g_btf_buckets[b] = ne;
+    return 0;
+}
+
+static long mock_btf_map_delete(const void *map_ptr, int map_type, size_t key_size, const void *key)
+{
+    (void)map_type;
+    size_t b = mock_btf_bucket_idx(map_ptr, key, key_size);
+    struct mock_btf_entry **pp = &g_btf_buckets[b];
+    while (*pp) {
+        struct mock_btf_entry *e = *pp;
+        if (e->map_ptr == map_ptr && e->key_size == key_size &&
+            memcmp(e->key, key, key_size) == 0) {
+            *pp = e->next;
+            free(e->key);
+            free(e->val);
+            free(e);
+            return 0;
+        }
+        pp = &e->next;
+    }
+    return -ENOENT;
+}
+
+#define bpf_map_lookup_elem(_m, _k) \
+    mock_btf_map_lookup((const void *)(_m), \
+        (int)(sizeof(*(_m)->type) / sizeof(int)), \
+        (uint32_t)(sizeof(*(_m)->max_entries) / sizeof(int)), \
+        sizeof(*(_m)->key), sizeof(*(_m)->value), (const void *)(_k))
+
+#define bpf_map_update_elem(_m, _k, _v, _fl) \
+    mock_btf_map_update((const void *)(_m), \
+        (int)(sizeof(*(_m)->type) / sizeof(int)), \
+        (uint32_t)(sizeof(*(_m)->max_entries) / sizeof(int)), \
+        sizeof(*(_m)->key), sizeof(*(_m)->value), \
+        (const void *)(_k), (const void *)(_v), (__u64)(_fl))
+
+#define bpf_map_delete_elem(_m, _k) \
+    mock_btf_map_delete((const void *)(_m), \
+        (int)(sizeof(*(_m)->type) / sizeof(int)), \
+        sizeof(*(_m)->key), (const void *)(_k))
+
+static __u64 bpf_ktime_get_ns(void)
+{
+    return g_mock_ktime_ns;
+}
+
+static __u32 bpf_get_prandom_u32(void)
+{
+    return g_mock_prandom_u32++;
+}
+
+static __u64 bpf_get_socket_cookie(const void *ctx)
+{
+    (void)ctx;
+    return g_mock_socket_cookie;
+}
+
+static long bpf_skb_pull_data(struct __sk_buff *skb, __u32 len)
+{
+    if (g_skb_pull_fail || !g_skb_backing || len == 0 || len > g_skb_backing_len)
+        return -EINVAL;
+    /* Relocate skb->data into g_skb_buf_b to verify callers reload data/data_end pointers */
+    memcpy(g_skb_buf_b, g_skb_backing, len);
+    skb->data = (__u32)(uintptr_t)g_skb_buf_b;
+    skb->data_end = (__u32)(uintptr_t)(g_skb_buf_b + len);
+    g_skb_pull_count++;
+    return 0;
+}
+
+static long bpf_l3_csum_replace(struct __sk_buff *skb, __u32 offset,
+                                __u64 from, __u64 to, __u64 flags)
+{
+    (void)skb;
+    if (g_l3_csum_count < MAX_CSUM_CALLS) {
+        g_l3_csum_calls[g_l3_csum_count].offset = offset;
+        g_l3_csum_calls[g_l3_csum_count].from = from;
+        g_l3_csum_calls[g_l3_csum_count].to = to;
+        g_l3_csum_calls[g_l3_csum_count].flags = flags;
+        g_l3_csum_count++;
+    }
+    return 0;
+}
+
+static long bpf_l4_csum_replace(struct __sk_buff *skb, __u32 offset,
+                                __u64 from, __u64 to, __u64 flags)
+{
+    (void)skb;
+    if (g_l4_csum_count < MAX_CSUM_CALLS) {
+        g_l4_csum_calls[g_l4_csum_count].offset = offset;
+        g_l4_csum_calls[g_l4_csum_count].from = from;
+        g_l4_csum_calls[g_l4_csum_count].to = to;
+        g_l4_csum_calls[g_l4_csum_count].flags = flags;
+        g_l4_csum_count++;
+    }
+    return 0;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "../src/xdns_bpf.c"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+static void init_skb_buffers(void)
+{
+    if (!g_skb_buf_a) {
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_32BIT
+        flags |= MAP_32BIT;
+#endif
+        g_skb_buf_a = mmap((void *)0x20000000ULL, 8192, PROT_READ | PROT_WRITE, flags, -1, 0);
+        g_skb_buf_b = mmap((void *)0x20010000ULL, 8192, PROT_READ | PROT_WRITE, flags, -1, 0);
+        assert(g_skb_buf_a != MAP_FAILED && g_skb_buf_b != MAP_FAILED);
+        assert((uintptr_t)g_skb_buf_a + 8192 <= 0xFFFFFFFFULL);
+        assert((uintptr_t)g_skb_buf_b + 8192 <= 0xFFFFFFFFULL);
+    }
+    memset(g_skb_buf_a, 0, 8192);
+    memset(g_skb_buf_b, 0, 8192);
+}
+
+static void setup_mock_skb(struct __sk_buff *skb, const unsigned char *pkt,
+                           __u32 full_len, __u32 linear_len)
+{
+    memset(skb, 0, sizeof(*skb));
+    memcpy(g_skb_buf_a, pkt, full_len);
+    g_skb_backing = g_skb_buf_a;
+    g_skb_backing_len = full_len;
+    skb->len = full_len;
+    skb->data = (__u32)(uintptr_t)g_skb_buf_a;
+    skb->data_end = (__u32)(uintptr_t)(g_skb_buf_a + linear_len);
+}
+
+static size_t build_eth_ipv4(unsigned char *buf, __u8 ihl, __u16 frag_off,
+                             __u8 proto, __u32 saddr, __u32 daddr, size_t l4_len)
+{
+    size_t ip_hdr_len = (size_t)ihl * 4U;
+    memset(buf, 0, 14 + ip_hdr_len);
+    struct ethhdr *eth = (struct ethhdr *)buf;
+    eth->h_proto = htons(ETH_P_IP);
+    struct iphdr *ip = (struct iphdr *)(buf + 14);
+    ip->version = 4;
+    ip->ihl = ihl;
+    ip->tot_len = htons((__u16)(ip_hdr_len + l4_len));
+    ip->frag_off = frag_off;
+    ip->ttl = 64;
+    ip->protocol = proto;
+    ip->saddr = saddr;
+    ip->daddr = daddr;
+    return 14 + ip_hdr_len;
+}
+
+static void seed_default_bpf_config(struct xdns_config *out_cfg)
+{
+    struct xdns_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.xkcp_dns_ip = htonl(0x7F000001U);   /* 127.0.0.1 */
+    cfg.xkcp_dns_port = htons(5353);
+    cfg.xkcp_tcp_ip = htonl(0xC0A80801U);   /* 192.168.8.1 */
+    cfg.xkcp_tcp_port = htons(12345);
+    cfg.xkcp_udp_ip = htonl(0xC0A80801U);   /* 192.168.8.1 */
+    cfg.xkcp_udp_port = htons(12346);
+    cfg.enabled = 1;
+    __u32 k0 = 0;
+    assert(bpf_map_update_elem(&xdns_config_map, &k0, &cfg, BPF_ANY) == 0);
+    if (out_cfg)
+        *out_cfg = cfg;
+}
+
+static void test_bpf_packet_and_session_flows(void)
+{
+    init_skb_buffers();
+    mock_btf_reset();
+
+    /* 1. parse_ipv4_unfragmented: ihl<5, ihl=6 (IP options), MF=1, frag_off!=0, DF=1 */
+    unsigned char raw[1500];
+    build_eth_ipv4(raw, 4, 0, IPPROTO_UDP, htonl(0xC0A8080AU), htonl(0x08080808U), 8);
+    assert(parse_ipv4_unfragmented(raw, raw + 34) == NULL); /* ihl == 4 rejected */
+
+    size_t l4_off = build_eth_ipv4(raw, 6, 0, IPPROTO_UDP, htonl(0xC0A8080AU), htonl(0x08080808U), 8);
+    assert(l4_off == 38);
+    assert(parse_ipv4_unfragmented(raw, raw + 34) == NULL); /* truncated before 24B IP hdr */
+    assert(parse_ipv4_unfragmented(raw, raw + 38) != NULL); /* valid ihl == 6 accepted */
+
+    build_eth_ipv4(raw, 5, htons(0x2000), IPPROTO_UDP, htonl(0xC0A8080AU), htonl(0x08080808U), 8);
+    assert(parse_ipv4_unfragmented(raw, raw + 42) == NULL); /* MF == 1 rejected */
+
+    build_eth_ipv4(raw, 5, htons(0x0001), IPPROTO_UDP, htonl(0xC0A8080AU), htonl(0x08080808U), 8);
+    assert(parse_ipv4_unfragmented(raw, raw + 42) == NULL); /* non-zero frag offset rejected */
+
+    build_eth_ipv4(raw, 5, htons(0x4000), IPPROTO_UDP, htonl(0xC0A8080AU), htonl(0x08080808U), 8);
+    assert(parse_ipv4_unfragmented(raw, raw + 42) != NULL); /* DF == 1 unfragmented accepted */
+
+    /* 2. Non-linear sk_buff pull_skb_if_needed + DNS DNAT + csum==0 vs BPF_F_MARK_MANGLED_0
+     *    + lookalike raw.githubusercontent.com isolation + inbound session-before-learn */
+    struct xdns_config cfg;
+    seed_default_bpf_config(&cfg);
+    __u64 gh_hash = xdns_hash_domain("github.com");
+    __u8 one = 1;
+    assert(bpf_map_update_elem(&xdns_domains, &gh_hash, &one, BPF_ANY) == 0);
+
+    /* 2a. Outbound query for raw.githubusercontent.com MUST pass untouched */
+    memset(raw, 0, sizeof(raw));
+    l4_off = build_eth_ipv4(raw, 5, 0, IPPROTO_UDP, htonl(0xC0A8080AU), htonl(0x08080808U), 64);
+    struct udphdr *udp = (struct udphdr *)(raw + l4_off);
+    udp->source = htons(51000);
+    udp->dest = htons(53);
+    udp->check = htons(0x1234);
+    struct dnshdr *dns = (struct dnshdr *)(raw + l4_off + sizeof(*udp));
+    dns->id = htons(0x1111);
+    dns->qdcount = htons(1);
+    size_t qoff = l4_off + sizeof(*udp) + sizeof(*dns);
+    qoff += encode_wire_name("raw.githubusercontent.com", raw + qoff, sizeof(raw) - qoff);
+    raw[qoff++] = 0; raw[qoff++] = 1; /* A */
+    raw[qoff++] = 0; raw[qoff++] = 1; /* IN */
+    udp->len = htons((__u16)(qoff - l4_off));
+    ((struct iphdr *)(raw + 14))->tot_len = htons((__u16)(qoff - 14));
+
+    struct __sk_buff skb;
+    setup_mock_skb(&skb, raw, (__u32)qoff, (__u32)qoff);
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    struct iphdr *out_ip = (struct iphdr *)(void *)(long)skb.data + 0;
+    out_ip = (struct iphdr *)((unsigned char *)(void *)(long)skb.data + 14);
+    assert(out_ip->daddr == htonl(0x08080808U)); /* untouched */
+
+    /* 2b. Non-linear outbound query for api.github.com with udp->check == 0 (RFC 768) */
+    memset(raw, 0, sizeof(raw));
+    l4_off = build_eth_ipv4(raw, 6, 0, IPPROTO_UDP, htonl(0xC0A8080AU), htonl(0x08080808U), 64);
+    udp = (struct udphdr *)(raw + l4_off);
+    udp->source = htons(51001);
+    udp->dest = htons(53);
+    udp->check = 0; /* RFC 768 zero checksum: must skip bpf_l4_csum_replace */
+    dns = (struct dnshdr *)(raw + l4_off + sizeof(*udp));
+    dns->id = htons(0x2222);
+    dns->qdcount = htons(1);
+    qoff = l4_off + sizeof(*udp) + sizeof(*dns);
+    qoff += encode_wire_name("api.github.com", raw + qoff, sizeof(raw) - qoff);
+    raw[qoff++] = 0; raw[qoff++] = 1;
+    raw[qoff++] = 0; raw[qoff++] = 1;
+    udp->len = htons((__u16)(qoff - l4_off));
+    ((struct iphdr *)(raw + 14))->tot_len = htons((__u16)(qoff - 14));
+
+    g_l3_csum_count = 0;
+    g_l4_csum_count = 0;
+    g_skb_pull_count = 0;
+    /* Truncate initial linear region at Ethernet + 24B IPv4 header (38 bytes) */
+    setup_mock_skb(&skb, raw, (__u32)qoff, 38U);
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    assert(g_skb_pull_count >= 1);
+    assert((void *)(long)skb.data == (void *)g_skb_buf_b); /* proved pointer reload after pull */
+    out_ip = (struct iphdr *)(g_skb_buf_b + 14);
+    struct udphdr *out_udp = (struct udphdr *)(g_skb_buf_b + 38);
+    assert(out_ip->daddr == cfg.xkcp_dns_ip);
+    assert(out_udp->dest == cfg.xkcp_dns_port);
+    assert(g_l3_csum_count == 1);
+    assert(g_l4_csum_count == 0); /* udp->check == 0 MUST skip L4 csum */
+
+    /* 2c. Outbound query with udp->check != 0 must pass BPF_F_MARK_MANGLED_0 */
+    udp->check = htons(0xBEEF);
+    dns->id = htons(0x2223);
+    g_l3_csum_count = 0;
+    g_l4_csum_count = 0;
+    setup_mock_skb(&skb, raw, (__u32)qoff, (__u32)qoff);
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    assert(g_l3_csum_count == 1);
+    assert(g_l4_csum_count == 2);
+    for (int i = 0; i < g_l4_csum_count; i++)
+        assert((g_l4_csum_calls[i].flags & BPF_F_MARK_MANGLED_0) != 0);
+
+    /* 3. Inbound UDP:5353 session-before-learn spoof rejection */
+    memset(raw, 0, sizeof(raw));
+    /* 3a. Spoofed source IP (!= cfg.xkcp_dns_ip) with A record 140.82.113.4 */
+    l4_off = build_eth_ipv4(raw, 5, 0, IPPROTO_UDP, htonl(0xC0A80899U), htonl(0xC0A8080AU), 96);
+    udp = (struct udphdr *)(raw + l4_off);
+    udp->source = cfg.xkcp_dns_port;
+    udp->dest = htons(51001);
+    udp->check = htons(0x3333);
+    dns = (struct dnshdr *)(raw + l4_off + sizeof(*udp));
+    dns->id = htons(0x2222);
+    dns->flags = htons(0x8180);
+    dns->qdcount = htons(1);
+    dns->ancount = htons(1);
+    size_t roff = l4_off + sizeof(*udp) + sizeof(*dns);
+    roff += encode_wire_name("api.github.com", raw + roff, sizeof(raw) - roff);
+    raw[roff++] = 0; raw[roff++] = 1;
+    raw[roff++] = 0; raw[roff++] = 1;
+    unsigned char ptr_c00c[2] = { 0xC0, 0x0C };
+    unsigned char gh_ip[4] = { 140, 82, 113, 4 };
+    roff = append_rr(raw, roff, ptr_c00c, 2, 1, 1, 300, gh_ip, 4);
+    udp->len = htons((__u16)(roff - l4_off));
+    ((struct iphdr *)(raw + 14))->tot_len = htons((__u16)(roff - 14));
+
+    __u32 gh_ip_be = htonl(0x8C527104U);
+    setup_mock_skb(&skb, raw, (__u32)roff, (__u32)roff);
+    assert(process_inbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_ip_set, &gh_ip_be) == NULL); /* NOT learned! */
+
+    /* 3b. Correct saddr == cfg.xkcp_dns_ip, but missing xdns_sessions entry (unsolicited tx_id 0x9999) */
+    ((struct iphdr *)(raw + 14))->saddr = cfg.xkcp_dns_ip;
+    dns->id = htons(0x9999);
+    setup_mock_skb(&skb, raw, (__u32)roff, 34U); /* also non-linear inbound */
+    assert(process_inbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_ip_set, &gh_ip_be) == NULL); /* NOT learned! */
+
+    /* 3c. Legitimate matching session (tx_id 0x2222) -> learns IP, reverse-SNATs, checks csum flags */
+    dns->id = htons(0x2222);
+    g_l4_csum_count = 0;
+    setup_mock_skb(&skb, raw, (__u32)roff, 34U);
+    assert(process_inbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_ip_set, &gh_ip_be) != NULL); /* Learned! */
+    out_ip = (struct iphdr *)(g_skb_buf_b + 14);
+    out_udp = (struct udphdr *)(g_skb_buf_b + 34);
+    assert(out_ip->saddr == htonl(0x08080808U));
+    assert(out_udp->source == htons(53));
+    assert(g_l4_csum_count == 2);
+    for (int i = 0; i < g_l4_csum_count; i++)
+        assert((g_l4_csum_calls[i].flags & BPF_F_MARK_MANGLED_0) != 0);
+
+    /* Replay of same response after session deletion must NOT learn a second rogue IP */
+    unsigned char rogue_ip[4] = { 198, 51, 100, 77 };
+    memcpy(raw + roff - 4, rogue_ip, 4);
+    __u32 rogue_ip_be = htonl(0xC633644DU);
+    setup_mock_skb(&skb, raw, (__u32)roff, (__u32)roff);
+    assert(process_inbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_ip_set, &rogue_ip_be) == NULL);
+
+    /* 4. TCP lifecycle: SYN -> FIN retention -> final ACK -> RST immediate delete -> non-proxied SYN cleanup */
+    memset(raw, 0, sizeof(raw));
+    l4_off = build_eth_ipv4(raw, 5, 0, IPPROTO_TCP, htonl(0xC0A8080AU), gh_ip_be, sizeof(struct tcphdr));
+    struct tcphdr *tcp = (struct tcphdr *)(raw + l4_off);
+    tcp->source = htons(52000);
+    tcp->dest = htons(443);
+    tcp->doff = 5;
+    tcp->syn = 1;
+
+    /* 4a. Self-loop guard: packet already destined to cfg.xkcp_tcp_ip is NOT redirected */
+    ((struct iphdr *)(raw + 14))->daddr = cfg.xkcp_tcp_ip;
+    setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*tcp)), (__u32)(l4_off + sizeof(*tcp)));
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    struct xdns_tcp_session_key tkey = {
+        .client_ip = htonl(0xC0A8080AU),
+        .client_port = htons(52000),
+        .pad = 0,
+    };
+    assert(bpf_map_lookup_elem(&xdns_tcp_sessions, &tkey) == NULL);
+
+    /* 4b. SYN to proxied IP 140.82.113.4 creates TCP session & DNATs */
+    ((struct iphdr *)(raw + 14))->daddr = gh_ip_be;
+    setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*tcp)), (__u32)(l4_off + sizeof(*tcp)));
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_tcp_sessions, &tkey) != NULL);
+    out_ip = (struct iphdr *)(g_skb_buf_a + 14);
+    assert(out_ip->daddr == cfg.xkcp_tcp_ip);
+
+    /* 4c. Outbound FIN,ACK & Inbound FIN,ACK MUST retain xdns_tcp_sessions */
+    tcp->syn = 0;
+    tcp->fin = 1;
+    tcp->ack = 1;
+    setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*tcp)), (__u32)(l4_off + sizeof(*tcp)));
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_tcp_sessions, &tkey) != NULL);
+
+    unsigned char in_tcp[128];
+    memset(in_tcp, 0, sizeof(in_tcp));
+    size_t in_off = build_eth_ipv4(in_tcp, 5, 0, IPPROTO_TCP, cfg.xkcp_tcp_ip, htonl(0xC0A8080AU), sizeof(struct tcphdr));
+    struct tcphdr *itcp = (struct tcphdr *)(in_tcp + in_off);
+    itcp->source = cfg.xkcp_tcp_port;
+    itcp->dest = htons(52000);
+    itcp->doff = 5;
+    itcp->fin = 1;
+    itcp->ack = 1;
+    setup_mock_skb(&skb, in_tcp, (__u32)(in_off + sizeof(*itcp)), (__u32)(in_off + sizeof(*itcp)));
+    assert(process_inbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_tcp_sessions, &tkey) != NULL); /* retained across FIN! */
+    out_ip = (struct iphdr *)(g_skb_buf_a + 14);
+    assert(out_ip->saddr == gh_ip_be);
+
+    /* 4d. Final ACK still reverse-SNATs; RST deletes immediately */
+    itcp->fin = 0;
+    itcp->ack = 1;
+    setup_mock_skb(&skb, in_tcp, (__u32)(in_off + sizeof(*itcp)), (__u32)(in_off + sizeof(*itcp)));
+    assert(process_inbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_tcp_sessions, &tkey) != NULL);
+
+    itcp->rst = 1;
+    setup_mock_skb(&skb, in_tcp, (__u32)(in_off + sizeof(*itcp)), (__u32)(in_off + sizeof(*itcp)));
+    assert(process_inbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_tcp_sessions, &tkey) == NULL); /* deleted on RST! */
+
+    /* 4e. Re-establish then test reused ephemeral port SYN to non-proxied IP deletes stale session */
+    tcp->fin = 0; tcp->ack = 0; tcp->rst = 0; tcp->syn = 1;
+    ((struct iphdr *)(raw + 14))->daddr = gh_ip_be;
+    setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*tcp)), (__u32)(l4_off + sizeof(*tcp)));
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_tcp_sessions, &tkey) != NULL);
+
+    ((struct iphdr *)(raw + 14))->daddr = htonl(0x09090909U); /* unproxied 9.9.9.9 */
+    setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*tcp)), (__u32)(l4_off + sizeof(*tcp)));
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    assert(bpf_map_lookup_elem(&xdns_tcp_sessions, &tkey) == NULL);
+
+    /* 5. 300-flow UDP NAT port allocation, collision probing, csum==0, and 30s idle reclamation */
+    g_mock_ktime_ns = 10000000000ULL; /* t = 10s */
+    for (int i = 0; i < 300; i++) {
+        memset(raw, 0, 128);
+        l4_off = build_eth_ipv4(raw, 5, 0, IPPROTO_UDP,
+                                htonl(0xC0A80810U + ((__u32)i / 100U)),
+                                gh_ip_be, sizeof(struct udphdr) + 4);
+        udp = (struct udphdr *)(raw + l4_off);
+        udp->source = htons((__u16)(40000 + i));
+        udp->dest = htons(443);
+        udp->len = htons(sizeof(struct udphdr) + 4);
+        udp->check = (i == 0) ? 0 : htons(0x5555);
+        g_l4_csum_count = 0;
+        setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*udp) + 4), (__u32)(l4_off + sizeof(*udp) + 4));
+        assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+        out_ip = (struct iphdr *)(g_skb_buf_a + 14);
+        out_udp = (struct udphdr *)(g_skb_buf_a + 34);
+        assert(out_ip->daddr == cfg.xkcp_udp_ip);
+        assert(out_udp->dest == cfg.xkcp_udp_port);
+        __u16 mport_host = ntohs(out_udp->source);
+        assert(mport_host >= 20000 && mport_host < 60000);
+        if (i == 0) {
+            assert(g_l4_csum_count == 0);
+        } else {
+            assert(g_l4_csum_count == 3);
+            for (int c = 0; c < 3; c++)
+                assert((g_l4_csum_calls[c].flags & BPF_F_MARK_MANGLED_0) != 0);
+        }
+    }
+
+    /* Reset sequence counter to 0 so all 16 probe steps [0..15] collide with active flows from t=10s */
+    __u32 k0 = 0, seq_zero = 0;
+    assert(bpf_map_update_elem(&xdns_udp_port_seq, &k0, &seq_zero, BPF_ANY) == 0);
+    g_mock_ktime_ns = 25000000000ULL; /* t = 25s (15s idle <= 30s): MUST NOT hijack active slots */
+    memset(raw, 0, 128);
+    l4_off = build_eth_ipv4(raw, 5, 0, IPPROTO_UDP, htonl(0xC0A808FEU), gh_ip_be, sizeof(struct udphdr) + 4);
+    udp = (struct udphdr *)(raw + l4_off);
+    udp->source = htons(61000);
+    udp->dest = htons(443);
+    udp->len = htons(sizeof(struct udphdr) + 4);
+    setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*udp) + 4), (__u32)(l4_off + sizeof(*udp) + 4));
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    out_ip = (struct iphdr *)(g_skb_buf_a + 14);
+    assert(out_ip->daddr == gh_ip_be); /* unrewritten because all 16 probe slots active */
+
+    /* Advance past 30s idle threshold (t = 45s -> 35s idle > 30s): reclaims slot 20000 & deletes old 5tuple */
+    assert(bpf_map_update_elem(&xdns_udp_port_seq, &k0, &seq_zero, BPF_ANY) == 0);
+    g_mock_ktime_ns = 45000000000ULL;
+    struct xdns_udp_5tuple_key stale_ukey = {
+        .client_ip = htonl(0xC0A80810U),
+        .orig_dst_ip = gh_ip_be,
+        .client_port = htons(40000),
+        .orig_dst_port = htons(443),
+    };
+    assert(bpf_map_lookup_elem(&xdns_udp_5tuple, &stale_ukey) != NULL);
+    setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*udp) + 4), (__u32)(l4_off + sizeof(*udp) + 4));
+    assert(process_outbound(&skb) == TC_ACT_UNSPEC);
+    out_ip = (struct iphdr *)(g_skb_buf_a + 14);
+    out_udp = (struct udphdr *)(g_skb_buf_a + 34);
+    assert(out_ip->daddr == cfg.xkcp_udp_ip);
+    assert(out_udp->source == htons(20000));
+    assert(bpf_map_lookup_elem(&xdns_udp_5tuple, &stale_ukey) == NULL); /* stale 5-tuple deleted! */
+
+    /* Inbound UDP reverse-NAT restores client endpoint & skips L4 csum when udp->check == 0 */
+    memset(raw, 0, 128);
+    l4_off = build_eth_ipv4(raw, 5, 0, IPPROTO_UDP, cfg.xkcp_udp_ip, htonl(0xC0A808FEU), sizeof(struct udphdr) + 4);
+    udp = (struct udphdr *)(raw + l4_off);
+    udp->source = cfg.xkcp_udp_port;
+    udp->dest = htons(20000);
+    udp->len = htons(sizeof(struct udphdr) + 4);
+    udp->check = 0;
+    g_l4_csum_count = 0;
+    setup_mock_skb(&skb, raw, (__u32)(l4_off + sizeof(*udp) + 4), (__u32)(l4_off + sizeof(*udp) + 4));
+    assert(process_inbound(&skb) == TC_ACT_UNSPEC);
+    out_ip = (struct iphdr *)(g_skb_buf_a + 14);
+    out_udp = (struct udphdr *)(g_skb_buf_a + 34);
+    assert(out_ip->saddr == gh_ip_be);
+    assert(out_udp->source == htons(443));
+    assert(out_udp->dest == htons(61000));
+    assert(g_l4_csum_count == 0);
+
+    /* 6. xdns_connect4 CIDR LPM matching + cookie -> sockops -> getsockopt + self-loop/zero guard */
+    struct xdns_cidr_key cidr16 = {
+        .prefixlen = 16,
+        .addr = htonl(0x0A580000U), /* 10.88.0.0/16 */
+    };
+    assert(bpf_map_update_elem(&xdns_cidr_set, &cidr16, &one, BPF_ANY) == 0);
+
+    struct bpf_sock_addr sa_ctx;
+    memset(&sa_ctx, 0, sizeof(sa_ctx));
+    sa_ctx.protocol = IPPROTO_TCP;
+    sa_ctx.user_ip4 = htonl(0x0A581234U); /* 10.88.18.52 matches 10.88.0.0/16 */
+    sa_ctx.user_port = htons(8443);
+    g_mock_socket_cookie = 0x123456789ABCDEF0ULL;
+    assert(xdns_connect4(&sa_ctx) == 1);
+    assert(sa_ctx.user_ip4 == cfg.xkcp_tcp_ip);
+    assert(sa_ctx.user_port == cfg.xkcp_tcp_port);
+
+    struct bpf_sock_ops skops;
+    memset(&skops, 0, sizeof(skops));
+    skops.op = BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB;
+    skops.local_ip4 = htonl(0x7F000001U);
+    skops.local_port = 55000; /* host byte order per BPF ABI */
+    assert(xdns_sockops(&skops) == 1);
+
+    struct bpf_sock mock_sk;
+    memset(&mock_sk, 0, sizeof(mock_sk));
+    mock_sk.dst_ip4 = htonl(0x7F000001U);
+    mock_sk.dst_port = 55000;
+    struct sockaddr_in orig_dst;
+    memset(&orig_dst, 0, sizeof(orig_dst));
+    struct bpf_sockopt sopt;
+    memset(&sopt, 0, sizeof(sopt));
+    sopt.sk = &mock_sk;
+    sopt.level = SOL_IP;
+    sopt.optname = SO_ORIGINAL_DST;
+    sopt.optval = &orig_dst;
+    sopt.optval_end = (&orig_dst) + 1;
+    sopt.retval = -1;
+    assert(xdns_getsockopt(&sopt) == 1);
+    assert(sopt.retval == 0);
+    assert(orig_dst.sin_addr.s_addr == htonl(0x0A581234U));
+    assert(orig_dst.sin_port == htons(8443));
+
+    /* Self-loop & zero-endpoint guards in xdns_connect4 */
+    struct xdns_cidr_key cidr_all = { .prefixlen = 0, .addr = 0 };
+    assert(bpf_map_update_elem(&xdns_cidr_set, &cidr_all, &one, BPF_ANY) == 0);
+    memset(&sa_ctx, 0, sizeof(sa_ctx));
+    sa_ctx.protocol = IPPROTO_TCP;
+    sa_ctx.user_ip4 = cfg.xkcp_tcp_ip; /* self-loop! */
+    sa_ctx.user_port = htons(443);
+    assert(xdns_connect4(&sa_ctx) == 1);
+    assert(sa_ctx.user_ip4 == cfg.xkcp_tcp_ip && sa_ctx.user_port == htons(443));
+
+    struct xdns_config zero_tcp_cfg = cfg;
+    zero_tcp_cfg.xkcp_tcp_port = 0;
+    assert(bpf_map_update_elem(&xdns_config_map, &k0, &zero_tcp_cfg, BPF_ANY) == 0);
+    sa_ctx.user_ip4 = htonl(0x01010101U);
+    sa_ctx.user_port = htons(443);
+    assert(xdns_connect4(&sa_ctx) == 1);
+    assert(sa_ctx.user_ip4 == htonl(0x01010101U) && sa_ctx.user_port == htons(443));
+
+    /* 7. account_session SMP out-of-order slot invariance + session_rate_bps */
+    struct xdns_tcp_session_val sv;
+    memset(&sv, 0, sizeof(sv));
+    sv.est_slot = 10; /* slot 10 = [40s..43s] */
+    sv.cur_s_bytes = 1000;
+    sv.prev_s_bytes = 400;
+    sv.bytes = 1400;
+    sv.packets = 2;
+
+    /* Out-of-order CPU packet arriving with timestamp from slot 9 (39s < 40s) */
+    account_session(&sv, 500, 39ULL * 1000000000ULL);
+    assert(sv.est_slot == 10);       /* MUST NOT regress to 9! */
+    assert(sv.cur_s_bytes == 1000);  /* current slot window preserved */
+    assert(sv.prev_s_bytes == 400);
+    assert(sv.bytes == 1900);        /* cumulative byte counter still updated */
+    assert(sv.packets == 3);
+
+    /* Advance by 1 slot to slot 11 (44s): prev_s_bytes becomes 1000 */
+    account_session(&sv, 2000, 44ULL * 1000000000ULL);
+    assert(sv.est_slot == 11);
+    assert(sv.prev_s_bytes == 1000);
+    assert(sv.cur_s_bytes == 2000);
+    assert(session_rate_bps(&sv, 46U) == (unsigned int)((1000ULL * 2 + 2000ULL * 2) * 8 / 16));
+
+    /* Advance by 2 slots to slot 13 (52s): prev_s_bytes resets to 0 */
+    account_session(&sv, 800, 52ULL * 1000000000ULL);
+    assert(sv.est_slot == 13);
+    assert(sv.prev_s_bytes == 0);
+    assert(sv.cur_s_bytes == 800);
+
+    mock_btf_reset();
+    printf("[PASS] test_bpf_packet_and_session_flows\n");
+}
+
 static void print_abi_summary(void)
 {
     printf("ABI sizeof(xdns_session_key)=%zu sizeof(xdns_session_val)=%zu "
@@ -1035,6 +1850,7 @@ int main(void)
     test_dns_answer_parsing();
     test_cidr_and_ctl_commands();
     test_realloc_percpu_and_loop_cap();
+    test_bpf_packet_and_session_flows();
     printf("All xdns-bpf C unit tests passed!\n");
     return 0;
 }

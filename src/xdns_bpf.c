@@ -5,8 +5,10 @@
 #include <linux/tcp.h>
 #include <linux/in.h>
 #include <linux/pkt_cls.h>
+#ifndef XDNS_USERSPACE_BPF_TEST
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
+#endif
 
 #include "xdns_bpf.h"
 #include "xdns_dns_parse.h"
@@ -991,9 +993,15 @@ int tc_xdns_egress(struct __sk_buff *skb)
 #endif
 }
 
+#ifndef SOL_IP
 #define SOL_IP 0
+#endif
+#ifndef SO_ORIGINAL_DST
 #define SO_ORIGINAL_DST 80
+#endif
+#ifndef AF_INET
 #define AF_INET 2
+#endif
 
 /*
  * Host Mode cgroup programs:
