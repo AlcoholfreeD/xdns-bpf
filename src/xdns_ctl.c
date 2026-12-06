@@ -351,21 +351,228 @@ static const char *get_default_ips_path(const char *user_file)
     return "static_ips.txt";
 }
 
+static int is_blank_or_comment_line(const char *line)
+{
+    if (!line)
+        return 1;
+    while (*line == ' ' || *line == '\t')
+        line++;
+    return (*line == '\0' || *line == '\r' || *line == '\n' || *line == '#');
+}
+
+/* Normalize and strictly validate an RFC 1035 domain name:
+ * - Strips leading whitespace, optional leading "*." or ".", and at most one trailing "." (FQDN)
+ * - Lowercases ASCII letters
+ * - Rejects trailing non-comment tokens, total length > 253 (or == 0), empty labels (".."),
+ *   labels > 63 bytes, leading/trailing '-' in any label, and any char outside [a-z0-9-.]
+ */
 static void normalize_domain(const char *in, char *out, size_t maxlen)
 {
-    while (*in == ' ' || *in == '\t') in++;
-    /* Strip leading *. or . if user specified wildcard prefix */
-    if (in[0] == '*' && in[1] == '.') in += 2;
-    else if (in[0] == '.') in += 1;
+    if (!out || maxlen == 0)
+        return;
+    out[0] = '\0';
+    if (!in)
+        return;
 
-    size_t i = 0;
-    while (*in && i < maxlen - 1) {
-        char c = *in++;
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#') break;
-        if (c >= 'A' && c <= 'Z') c += ('a' - 'A');
-        out[i++] = c;
+    while (*in == ' ' || *in == '\t')
+        in++;
+    if (*in == '\0' || *in == '\r' || *in == '\n' || *in == '#')
+        return;
+
+    /* Strip leading *. or . if user specified wildcard prefix */
+    if (in[0] == '*' && in[1] == '.')
+        in += 2;
+    else if (in[0] == '.')
+        in += 1;
+
+    const char *tok_start = in;
+    while (*in && *in != ' ' && *in != '\t' && *in != '\r' && *in != '\n' && *in != '#')
+        in++;
+    size_t tok_len = (size_t)(in - tok_start);
+
+    /* Ensure only whitespace or # comment follows on the line */
+    while (*in == ' ' || *in == '\t')
+        in++;
+    if (*in != '\0' && *in != '\r' && *in != '\n' && *in != '#')
+        return;
+
+    /* Strip at most one trailing dot (FQDN root label) */
+    if (tok_len > 0 && tok_start[tok_len - 1] == '.')
+        tok_len--;
+
+    if (tok_len == 0 || tok_len > 253 || tok_len >= maxlen)
+        return;
+
+    size_t label_len = 0;
+    for (size_t i = 0; i < tok_len; i++) {
+        char c = tok_start[i];
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c + ('a' - 'A'));
+
+        if (c == '.') {
+            if (label_len == 0 || out[i - 1] == '-') {
+                out[0] = '\0';
+                return;
+            }
+            out[i] = '.';
+            label_len = 0;
+            continue;
+        }
+
+        int ok_char = ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-');
+        if (!ok_char || (label_len == 0 && c == '-')) {
+            out[0] = '\0';
+            return;
+        }
+        label_len++;
+        if (label_len > 63) {
+            out[0] = '\0';
+            return;
+        }
+        out[i] = c;
     }
-    out[i] = '\0';
+
+    if (label_len == 0 || out[tok_len - 1] == '-') {
+        out[0] = '\0';
+        return;
+    }
+    out[tok_len] = '\0';
+}
+
+static FILE *open_atomic_tmpfile(const char *target_file, char *tmp_path, size_t tmp_cap)
+{
+    int n = snprintf(tmp_path, tmp_cap, "%s.tmp.XXXXXX", target_file);
+    if (n < 0 || (size_t)n >= tmp_cap) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    int tfd = mkstemp(tmp_path);
+    if (tfd < 0)
+        return NULL;
+
+    struct stat st;
+    mode_t mode = 0644;
+    if (stat(target_file, &st) == 0)
+        mode = st.st_mode & 0777;
+    (void)fchmod(tfd, mode);
+
+    FILE *wfp = fdopen(tfd, "w");
+    if (!wfp) {
+        int saved = errno;
+        close(tfd);
+        unlink(tmp_path);
+        errno = saved;
+        return NULL;
+    }
+    return wfp;
+}
+
+static int commit_atomic_tmpfile(FILE *wfp, const char *tmp_path, const char *target_file)
+{
+    if (ferror(wfp) || fflush(wfp) != 0) {
+        int saved = errno ? errno : EIO;
+        fclose(wfp);
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+    if (fsync(fileno(wfp)) != 0) {
+        int saved = errno;
+        fclose(wfp);
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+    if (fclose(wfp) != 0) {
+        int saved = errno;
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+    if (rename(tmp_path, target_file) != 0) {
+        int saved = errno;
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+static int persist_domain_add_atomic(const char *target_file, const char *norm, int *already_in_file)
+{
+    *already_in_file = 0;
+
+    FILE *fp = fopen(target_file, "r");
+    if (!fp && errno != ENOENT)
+        return -1;
+
+    if (fp) {
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            char existing[256];
+            normalize_domain(line, existing, sizeof(existing));
+            if (existing[0] != '\0' && strcmp(existing, norm) == 0) {
+                *already_in_file = 1;
+                fclose(fp);
+                return 0;
+            }
+        }
+        if (ferror(fp)) {
+            fclose(fp);
+            errno = EIO;
+            return -1;
+        }
+        rewind(fp);
+    }
+
+    char tmp_path[PATH_MAX];
+    FILE *wfp = open_atomic_tmpfile(target_file, tmp_path, sizeof(tmp_path));
+    if (!wfp) {
+        if (fp)
+            fclose(fp);
+        return -1;
+    }
+
+    int last_ch = '\n';
+    if (fp) {
+        int ch;
+        while ((ch = fgetc(fp)) != EOF) {
+            if (fputc(ch, wfp) == EOF) {
+                int saved = errno ? errno : EIO;
+                fclose(fp);
+                fclose(wfp);
+                unlink(tmp_path);
+                errno = saved;
+                return -1;
+            }
+            last_ch = ch;
+        }
+        if (ferror(fp)) {
+            fclose(fp);
+            fclose(wfp);
+            unlink(tmp_path);
+            errno = EIO;
+            return -1;
+        }
+        fclose(fp);
+    }
+
+    if (last_ch != '\n' && fputc('\n', wfp) == EOF) {
+        int saved = errno ? errno : EIO;
+        fclose(wfp);
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+    if (fprintf(wfp, "%s\n", norm) < 0) {
+        int saved = errno ? errno : EIO;
+        fclose(wfp);
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+
+    return commit_atomic_tmpfile(wfp, tmp_path, target_file);
 }
 
 static int cmd_add_domain(const char *domain, const char *file)
@@ -373,7 +580,7 @@ static int cmd_add_domain(const char *domain, const char *file)
     char norm[256];
     normalize_domain(domain, norm, sizeof(norm));
     if (norm[0] == '\0') {
-        fprintf(stderr, "Error: Invalid domain name '%s'\n", domain);
+        fprintf(stderr, "Error: Invalid domain name '%s'\n", domain ? domain : "");
         return 1;
     }
 
@@ -382,6 +589,17 @@ static int cmd_add_domain(const char *domain, const char *file)
         perror("Failed to open xdns_domains map");
         return 1;
     }
+
+    /* Atomically persist to domains file before mutating kernel state */
+    const char *target_file = get_default_domains_path(file);
+    int already_in_file = 0;
+    if (persist_domain_add_atomic(target_file, norm, &already_in_file) != 0) {
+        fprintf(stderr, "Error: Could not persist '%s' to %s: %s\n",
+                norm, target_file, strerror(errno));
+        close(fd);
+        return 1;
+    }
+
     __u64 hash = xdns_hash_domain(norm);
     __u8 val = 1;
     if (bpf_map_update(fd, &hash, &val, BPF_ANY) < 0) {
@@ -392,33 +610,8 @@ static int cmd_add_domain(const char *domain, const char *file)
     close(fd);
 
     printf("Kernel: Activated '%s' (hash: 0x%016llx)\n", norm, (unsigned long long)hash);
-
-    /* Persist to domains file */
-    const char *target_file = get_default_domains_path(file);
-    int already_in_file = 0;
-    FILE *fp = fopen(target_file, "r");
-    if (fp) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp)) {
-            char existing[256];
-            normalize_domain(line, existing, sizeof(existing));
-            if (existing[0] != '\0' && strcasecmp(existing, norm) == 0) {
-                already_in_file = 1;
-                break;
-            }
-        }
-        fclose(fp);
-    }
-
     if (!already_in_file) {
-        fp = fopen(target_file, "a");
-        if (fp) {
-            fprintf(fp, "%s\n", norm);
-            fclose(fp);
-            printf("File  : Appended '%s' to %s\n", norm, target_file);
-        } else {
-            fprintf(stderr, "Notice: Could not write to %s (read-only or permission denied)\n", target_file);
-        }
+        printf("File  : Appended '%s' to %s\n", norm, target_file);
     } else {
         printf("File  : Domain '%s' already exists in %s\n", norm, target_file);
     }
@@ -431,7 +624,7 @@ static int cmd_del_domain(const char *domain, const char *file)
     char norm[256];
     normalize_domain(domain, norm, sizeof(norm));
     if (norm[0] == '\0') {
-        fprintf(stderr, "Error: Invalid domain name '%s'\n", domain);
+        fprintf(stderr, "Error: Invalid domain name '%s'\n", domain ? domain : "");
         return 1;
     }
 
@@ -448,41 +641,62 @@ static int cmd_del_domain(const char *domain, const char *file)
     }
     close(fd);
 
-    /* Remove from domains file */
+    /* Atomically remove from domains file if present */
     const char *target_file = get_default_domains_path(file);
     FILE *fp = fopen(target_file, "r");
-    if (fp) {
-        char temp_file[512];
-        snprintf(temp_file, sizeof(temp_file), "%s.tmp", target_file);
-        FILE *wfp = fopen(temp_file, "w");
-        if (wfp) {
-            char line[256];
-            int removed = 0;
-            while (fgets(line, sizeof(line), fp)) {
-                char existing[256];
-                normalize_domain(line, existing, sizeof(existing));
-                if (existing[0] != '\0' && strcasecmp(existing, norm) == 0) {
-                    removed = 1;
-                    continue;
-                }
-                fputs(line, wfp);
-            }
-            fclose(wfp);
-            fclose(fp);
-            if (removed) {
-                if (rename(temp_file, target_file) != 0) {
-                    unlink(temp_file);
-                    fprintf(stderr, "Error: Could not update %s: %s\n", target_file, strerror(errno));
-                    return 1;
-                }
-                printf("File  : Removed '%s' from %s\n", norm, target_file);
-            } else {
-                unlink(temp_file);
-                printf("File  : Domain '%s' was not found in %s\n", norm, target_file);
-            }
-        } else {
-            fclose(fp);
+    if (!fp) {
+        if (errno == ENOENT)
+            return 0;
+        fprintf(stderr, "Error: Could not open %s: %s\n", target_file, strerror(errno));
+        return 1;
+    }
+
+    char tmp_path[PATH_MAX];
+    FILE *wfp = open_atomic_tmpfile(target_file, tmp_path, sizeof(tmp_path));
+    if (!wfp) {
+        fclose(fp);
+        fprintf(stderr, "Error: Could not create temporary file for %s: %s\n",
+                target_file, strerror(errno));
+        return 1;
+    }
+
+    char line[512];
+    int removed = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        char existing[256];
+        normalize_domain(line, existing, sizeof(existing));
+        if (existing[0] != '\0' && strcmp(existing, norm) == 0) {
+            removed = 1;
+            continue;
         }
+        if (fputs(line, wfp) == EOF) {
+            int saved = errno ? errno : EIO;
+            fclose(fp);
+            fclose(wfp);
+            unlink(tmp_path);
+            fprintf(stderr, "Error: Write failure updating %s: %s\n", target_file, strerror(saved));
+            return 1;
+        }
+    }
+    if (ferror(fp)) {
+        fclose(fp);
+        fclose(wfp);
+        unlink(tmp_path);
+        fprintf(stderr, "Error: Read failure on %s\n", target_file);
+        return 1;
+    }
+    fclose(fp);
+
+    if (removed) {
+        if (commit_atomic_tmpfile(wfp, tmp_path, target_file) != 0) {
+            fprintf(stderr, "Error: Could not update %s: %s\n", target_file, strerror(errno));
+            return 1;
+        }
+        printf("File  : Removed '%s' from %s\n", norm, target_file);
+    } else {
+        fclose(wfp);
+        unlink(tmp_path);
+        printf("File  : Domain '%s' was not found in %s\n", norm, target_file);
     }
 
     return 0;
@@ -1015,23 +1229,7 @@ static int cmd_load_ips(const char *file)
     return 0;
 }
 
-/* Delete every remaining element. Passing NULL as current key always yields
- * the first key still present, which is the safe pattern while deleting. */
-static int bpf_map_clear(int fd, void *key, size_t key_size, __u32 fallback_max)
-{
-    int deleted = 0;
-    __u32 max_entries = bpf_map_max_entries(fd, fallback_max);
-
-    for (__u32 iter = 0; iter < max_entries && bpf_map_get_next_key(fd, NULL, key) == 0; iter++) {
-        if (bpf_map_delete(fd, key) != 0)
-            return -1;
-        deleted++;
-        memset(key, 0, key_size);
-    }
-    return deleted;
-}
-
-static int cmd_load_domains_into(int fd, const char *file, int *loaded)
+static int parse_domains_file_hashes(const char *file, __u64 **out_hashes, size_t *out_count)
 {
     FILE *fp = fopen(file, "r");
     if (!fp) {
@@ -1039,39 +1237,82 @@ static int cmd_load_domains_into(int fd, const char *file, int *loaded)
         return 1;
     }
 
-    char line[256];
-    int count = 0;
+    size_t cap = 64;
+    __u64 *hashes = malloc(cap * sizeof(__u64));
+    if (!hashes) {
+        fclose(fp);
+        return 1;
+    }
+    size_t count = 0;
+
+    char line[512];
     while (fgets(line, sizeof(line), fp)) {
+        if (is_blank_or_comment_line(line))
+            continue;
         char norm[256];
         normalize_domain(line, norm, sizeof(norm));
-        if (norm[0] == '\0') continue;
+        if (norm[0] == '\0') {
+            fprintf(stderr, "Warning: Skipping invalid domain entry in %s\n", file);
+            continue;
+        }
+        __u64 h = xdns_hash_domain(norm);
+        int dup = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (hashes[i] == h) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            if (count >= cap && xdns_grow_array((void **)&hashes, &cap, sizeof(__u64)) != 0) {
+                free(hashes);
+                fclose(fp);
+                return 1;
+            }
+            hashes[count++] = h;
+        }
+    }
 
-        __u64 hash = xdns_hash_domain(norm);
-        __u8 val = 1;
-        if (bpf_map_update(fd, &hash, &val, BPF_ANY) == 0)
-            count++;
+    if (ferror(fp)) {
+        free(hashes);
+        fclose(fp);
+        return 1;
     }
     fclose(fp);
-    if (loaded)
-        *loaded = count;
+
+    *out_hashes = hashes;
+    *out_count = count;
     return 0;
 }
 
 static int cmd_load_domains(const char *file)
 {
+    if (!file || file[0] == '\0') {
+        fprintf(stderr, "Error: Missing domains file path\n");
+        return 1;
+    }
+    __u64 *hashes = NULL;
+    size_t count = 0;
+    if (parse_domains_file_hashes(file, &hashes, &count) != 0)
+        return 1;
+
     int fd = bpf_open_map("xdns_domains");
     if (fd < 0) {
+        free(hashes);
         perror("Failed to open xdns_domains map");
         return 1;
     }
 
-    int count = 0;
-    int rc = cmd_load_domains_into(fd, file, &count);
+    int updated = 0;
+    __u8 val = 1;
+    for (size_t i = 0; i < count; i++) {
+        if (bpf_map_update(fd, &hashes[i], &val, BPF_ANY) == 0)
+            updated++;
+    }
+    free(hashes);
     close(fd);
-    if (rc != 0)
-        return rc;
 
-    printf("Successfully loaded %d domains into proxy domain list\n", count);
+    printf("Successfully loaded %d domains into proxy domain list\n", updated);
     return 0;
 }
 
@@ -1144,28 +1385,81 @@ static int cmd_clear_ips(void)
 static int cmd_reload_domains(const char *file)
 {
     const char *path = get_default_domains_path(file);
+
+    /* 1. Validate & parse target file BEFORE opening or mutating live BPF maps */
+    __u64 *desired = NULL;
+    size_t desired_count = 0;
+    if (parse_domains_file_hashes(path, &desired, &desired_count) != 0)
+        return 1;
+
     int fd = bpf_open_map("xdns_domains");
     if (fd < 0) {
+        free(desired);
         perror("Failed to open xdns_domains map");
         return 1;
     }
 
-    __u64 dkey = 0;
-    int removed = bpf_map_clear(fd, &dkey, sizeof(dkey), XDNS_DEFAULT_MAX_DOMAINS);
-    if (removed < 0) {
-        perror("Failed to clear xdns_domains");
+    /* 2. Upsert all desired domains FIRST so retained entries never leave the map */
+    int loaded = 0;
+    __u8 val = 1;
+    for (size_t i = 0; i < desired_count; i++) {
+        if (bpf_map_update(fd, &desired[i], &val, BPF_ANY) != 0) {
+            perror("Failed to update xdns_domains map");
+            free(desired);
+            close(fd);
+            return 1;
+        }
+        loaded++;
+    }
+
+    /* 3. Collect stale keys not present in desired[], bounded by max_entries */
+    size_t stale_cap = 64;
+    __u64 *stale = malloc(stale_cap * sizeof(__u64));
+    if (!stale) {
+        free(desired);
         close(fd);
         return 1;
     }
+    size_t stale_count = 0;
 
-    int loaded = 0;
-    int rc = cmd_load_domains_into(fd, path, &loaded);
+    __u64 key = 0, next_key = 0;
+    __u64 *cur_key = NULL;
+    __u32 max_entries = bpf_map_max_entries(fd, XDNS_DEFAULT_MAX_DOMAINS);
+
+    for (__u32 iter = 0; iter < max_entries && bpf_map_get_next_key(fd, cur_key, &next_key) == 0; iter++) {
+        int keep = 0;
+        for (size_t i = 0; i < desired_count; i++) {
+            if (desired[i] == next_key) {
+                keep = 1;
+                break;
+            }
+        }
+        if (!keep) {
+            if (stale_count >= stale_cap &&
+                xdns_grow_array((void **)&stale, &stale_cap, sizeof(__u64)) != 0) {
+                free(stale);
+                free(desired);
+                close(fd);
+                return 1;
+            }
+            stale[stale_count++] = next_key;
+        }
+        key = next_key;
+        cur_key = &key;
+    }
+    free(desired);
+
+    /* 4. Prune only stale keys */
+    int removed = 0;
+    for (size_t i = 0; i < stale_count; i++) {
+        if (bpf_map_delete(fd, &stale[i]) == 0)
+            removed++;
+    }
+    free(stale);
     close(fd);
-    if (rc != 0)
-        return rc;
 
-    printf("Kernel domains replaced from %s: removed %d, loaded %d\n",
-           path, removed, loaded);
+    printf("Kernel domains synchronized from %s: loaded %d, removed %d\n",
+           path, loaded, removed);
 
     /* Learned IPs belong to the previous domain set; drop them so traffic
      * is not still steered until TTL expiry. Static redirect IPs are preserved. */

@@ -127,7 +127,16 @@ struct mock_cidr_ent {
     int used;
 };
 
+struct mock_dom_ent {
+    __u64 key;
+    __u8 val;
+    int used;
+};
+
 #define MOCK_CAP 256
+static struct mock_dom_ent g_dom_map[MOCK_CAP];
+static int g_dom_delete_calls = 0;
+static int g_min_active_domains_seen = 0;
 static struct mock_ip_ent g_ip_map[MOCK_CAP];
 static struct mock_cidr_ent g_cidr_map[MOCK_CAP];
 static struct xdns_config g_cfg_map;
@@ -135,12 +144,24 @@ static int g_cfg_written = 0;
 static __u32 g_fake_max_entries_override = 0;
 static int g_infinite_get_next_key = 0;
 
+static int mock_active_domains_count(void)
+{
+    int cnt = 0;
+    for (int i = 0; i < MOCK_CAP; i++)
+        if (g_dom_map[i].used)
+            cnt++;
+    return cnt;
+}
+
 static void mock_reset(void)
 {
     memset(g_fd_map, 0, sizeof(g_fd_map));
     memset(g_opened_paths, 0, sizeof(g_opened_paths));
     g_opened_path_count = 0;
     g_tc_globals_available = 1;
+    memset(g_dom_map, 0, sizeof(g_dom_map));
+    g_dom_delete_calls = 0;
+    g_min_active_domains_seen = 0;
     memset(g_ip_map, 0, sizeof(g_ip_map));
     memset(g_cidr_map, 0, sizeof(g_cidr_map));
     memset(&g_cfg_map, 0, sizeof(g_cfg_map));
@@ -267,6 +288,76 @@ static int bpf_sys(int cmd, union bpf_attr *attr)
             return 0;
         errno = ENOENT;
         return -1;
+    }
+
+    if (mid == MAP_DOMAINS) {
+        if (cmd == BPF_MAP_UPDATE_ELEM) {
+            __u64 k = *(__u64 *)(uintptr_t)attr->key;
+            __u8 v = *(__u8 *)(uintptr_t)attr->value;
+            for (int i = 0; i < MOCK_CAP; i++) {
+                if (g_dom_map[i].used && g_dom_map[i].key == k) {
+                    g_dom_map[i].val = v;
+                    return 0;
+                }
+            }
+            for (int i = 0; i < MOCK_CAP; i++) {
+                if (!g_dom_map[i].used) {
+                    g_dom_map[i].used = 1;
+                    g_dom_map[i].key = k;
+                    g_dom_map[i].val = v;
+                    return 0;
+                }
+            }
+            errno = ENOSPC;
+            return -1;
+        }
+        if (cmd == BPF_MAP_LOOKUP_ELEM) {
+            __u64 k = *(__u64 *)(uintptr_t)attr->key;
+            for (int i = 0; i < MOCK_CAP; i++) {
+                if (g_dom_map[i].used && g_dom_map[i].key == k) {
+                    *(__u8 *)(uintptr_t)attr->value = g_dom_map[i].val;
+                    return 0;
+                }
+            }
+            errno = ENOENT;
+            return -1;
+        }
+        if (cmd == BPF_MAP_DELETE_ELEM) {
+            __u64 k = *(__u64 *)(uintptr_t)attr->key;
+            for (int i = 0; i < MOCK_CAP; i++) {
+                if (g_dom_map[i].used && g_dom_map[i].key == k) {
+                    g_dom_map[i].used = 0;
+                    g_dom_delete_calls++;
+                    int cur_cnt = mock_active_domains_count();
+                    if (cur_cnt < g_min_active_domains_seen)
+                        g_min_active_domains_seen = cur_cnt;
+                    return 0;
+                }
+            }
+            errno = ENOENT;
+            return -1;
+        }
+        if (cmd == BPF_MAP_GET_NEXT_KEY) {
+            const __u64 *cur = (const __u64 *)(uintptr_t)attr->key;
+            int start = 0;
+            if (cur) {
+                start = MOCK_CAP;
+                for (int i = 0; i < MOCK_CAP; i++) {
+                    if (g_dom_map[i].used && g_dom_map[i].key == *cur) {
+                        start = i + 1;
+                        break;
+                    }
+                }
+            }
+            for (int i = start; i < MOCK_CAP; i++) {
+                if (g_dom_map[i].used) {
+                    *(__u64 *)(uintptr_t)attr->next_key = g_dom_map[i].key;
+                    return 0;
+                }
+            }
+            errno = ENOENT;
+            return -1;
+        }
     }
 
     if (mid == MAP_IP_SET) {
@@ -1843,12 +1934,132 @@ static void print_abi_summary(void)
            sizeof(struct xdns_stats), sizeof(struct xdns_ip_traffic), sizeof(struct xdns_ip_name));
 }
 
+static void test_domain_validation_atomic_and_diff_reload(void)
+{
+    mock_reset();
+
+    char tmp_dir[] = "/tmp/xdns_dom_test_XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    char dom_file[PATH_MAX];
+    snprintf(dom_file, sizeof(dom_file), "%s/proxy_domains.txt", tmp_dir);
+
+    /* 1. Trailing-dot FQDN & wildcard normalization + atomic persistence */
+    assert(cmd_add_domain("Example.COM.", dom_file) == 0);
+    assert(cmd_add_domain("*.Sub-01.Example.COM.", dom_file) == 0);
+    assert(mock_active_domains_count() == 2);
+
+    /* Duplicate (different case / without trailing dot) must not duplicate file line */
+    assert(cmd_add_domain("example.com", dom_file) == 0);
+    assert(mock_active_domains_count() == 2);
+
+    FILE *fp = fopen(dom_file, "r");
+    assert(fp != NULL);
+    char lines[8][256];
+    int nlines = 0;
+    while (nlines < 8 && fgets(lines[nlines], sizeof(lines[nlines]), fp))
+        nlines++;
+    fclose(fp);
+    assert(nlines == 2);
+    assert(strcmp(lines[0], "example.com\n") == 0);
+    assert(strcmp(lines[1], "sub-01.example.com\n") == 0);
+
+    /* 2. Strict RFC 1035 rejection: empty, leading/trailing '-', '..', >63 label, >253 total, invalid chars */
+    char over63[80];
+    memset(over63, 'a', 64);
+    memcpy(over63 + 64, ".com", 5);
+
+    char exact253[260];
+    /* 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 */
+    memset(exact253, 'x', 63); exact253[63] = '.';
+    memset(exact253 + 64, 'y', 63); exact253[127] = '.';
+    memset(exact253 + 128, 'z', 63); exact253[191] = '.';
+    memset(exact253 + 192, 'w', 61); exact253[253] = '\0';
+    assert(strlen(exact253) == 253);
+
+    char over253[260];
+    memcpy(over253, exact253, 253);
+    over253[253] = 'q'; /* 62-char last label -> total 254 > 253 */
+    over253[254] = '\0';
+
+    const char *bad_domains[] = {
+        "",
+        ".",
+        "..",
+        "*. ",
+        "-bad.com",
+        "bad-.com",
+        "a.-bad.com",
+        "a.bad-.com",
+        "a..b.com",
+        "example.com..",
+        "bad_underscore.com",
+        "bad/slash.com",
+        "evil.com;id",
+        "two tokens.com",
+        over63,
+        over253,
+    };
+    for (size_t i = 0; i < sizeof(bad_domains) / sizeof(bad_domains[0]); i++) {
+        assert(cmd_add_domain(bad_domains[i], dom_file) == 1);
+        assert(cmd_del_domain(bad_domains[i], dom_file) == 1);
+    }
+    assert(mock_active_domains_count() == 2);
+
+    /* Exact 253-byte valid domain (+ trailing dot = 254 input chars) MUST succeed */
+    char exact253_dot[264];
+    snprintf(exact253_dot, sizeof(exact253_dot), "%s.", exact253);
+    assert(cmd_add_domain(exact253_dot, dom_file) == 0);
+    assert(mock_active_domains_count() == 3);
+    assert(cmd_del_domain(exact253, dom_file) == 0);
+    assert(mock_active_domains_count() == 2);
+
+    /* Write failure (unwritable directory path) MUST return non-zero error */
+    assert(cmd_add_domain("valid.org", "/nonexistent_xdns_dir_99999/proxy_domains.txt") == 1);
+
+    /* 3. Missing explicit file on cmd_reload_domains MUST fail BEFORE mutating live BPF map */
+    g_dom_delete_calls = 0;
+    assert(cmd_reload_domains("/nonexistent_xdns_dir_99999/missing_domains.txt") == 1);
+    assert(g_dom_delete_calls == 0);
+    assert(mock_active_domains_count() == 2);
+
+    /* 4. Differential cmd_reload_domains: upserts new keys BEFORE pruning stale keys (no 0-entry window) */
+    fp = fopen(dom_file, "w");
+    assert(fp != NULL);
+    fprintf(fp, "# updated domains\nExample.COM.\nNew-Host.Net.\n");
+    fclose(fp);
+
+    g_dom_delete_calls = 0;
+    g_min_active_domains_seen = mock_active_domains_count(); /* starts at 2 */
+    assert(cmd_reload_domains(dom_file) == 0);
+    assert(g_dom_delete_calls == 1);        /* ONLY sub-01.example.com deleted; example.com kept in place */
+    assert(g_min_active_domains_seen >= 2); /* map count went 2 -> 3 -> 2, NEVER dropped to 0 or 1! */
+    assert(mock_active_domains_count() == 2);
+
+    __u64 h_keep = xdns_hash_domain("example.com");
+    __u64 h_new = xdns_hash_domain("new-host.net");
+    __u64 h_stale = xdns_hash_domain("sub-01.example.com");
+    int saw_keep = 0, saw_new = 0, saw_stale = 0;
+    for (int i = 0; i < MOCK_CAP; i++) {
+        if (!g_dom_map[i].used) continue;
+        if (g_dom_map[i].key == h_keep) saw_keep = 1;
+        if (g_dom_map[i].key == h_new) saw_new = 1;
+        if (g_dom_map[i].key == h_stale) saw_stale = 1;
+    }
+    assert(saw_keep && saw_new && !saw_stale);
+
+    assert(cmd_list_domains(dom_file) == 0);
+    unlink(dom_file);
+    rmdir(tmp_dir);
+    printf("[PASS] test_domain_validation_atomic_and_diff_reload\n");
+}
+
 int main(void)
 {
     print_abi_summary();
     test_qname_hashing();
     test_dns_answer_parsing();
     test_cidr_and_ctl_commands();
+    test_domain_validation_atomic_and_diff_reload();
     test_realloc_percpu_and_loop_cap();
     test_bpf_packet_and_session_flows();
     printf("All xdns-bpf C unit tests passed!\n");

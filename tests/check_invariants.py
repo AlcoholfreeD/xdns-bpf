@@ -26,6 +26,20 @@ def strip_c_comments_and_strings(src: str) -> str:
     return pattern.sub(repl, src)
 
 
+def check_tc_act_unspec_only() -> list[str]:
+    errors: list[str] = []
+    bpf_file = REPO_ROOT / "src" / "xdns_bpf.c"
+    raw = bpf_file.read_text(encoding="utf-8")
+    cleaned = strip_c_comments_and_strings(raw)
+    for lineno, line in enumerate(cleaned.splitlines(), start=1):
+        m = re.search(r"\b(TC_ACT_OK|TC_ACT_SHOT)\b", line)
+        if m:
+            errors.append(
+                f"src/xdns_bpf.c:{lineno}: forbidden {m.group(1)}; TC filters must return TC_ACT_UNSPEC"
+            )
+    return errors
+
+
 def check_no_system_calls() -> list[str]:
     errors: list[str] = []
     for c_file in sorted((REPO_ROOT / "src").glob("*.[ch]")):
@@ -150,6 +164,7 @@ def check_utf8_and_lf() -> list[str]:
 
 def main() -> int:
     errors: list[str] = []
+    errors.extend(check_tc_act_unspec_only())
     errors.extend(check_no_system_calls())
     errors.extend(check_map_pin_cleanup_parity())
     errors.extend(check_packaging_scripts())
