@@ -2,6 +2,9 @@
 #define _GNU_SOURCE
 #endif
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -184,6 +187,9 @@ static enum mock_map_id path_to_map_id(const char *p)
     return MAP_NONE;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static int bpf_sys(int cmd, union bpf_attr *attr)
 {
     if (cmd == BPF_OBJ_GET) {
@@ -1076,6 +1082,21 @@ static void test_realloc_percpu_and_loop_cap(void)
     g_fail_realloc = 1;
     assert(cmd_load_ips(tmp_oom) == 1);
     unlink(tmp_oom);
+
+    /* OOM realloc failure inside parse_domains_file_hashes / cmd_load_domains (>64 entries) */
+    char tmp_dom_oom[] = "/tmp/xdns_oom_dom_XXXXXX";
+    int dofd = mkstemp(tmp_dom_oom);
+    assert(dofd >= 0);
+    FILE *dofp = fdopen(dofd, "w");
+    assert(dofp != NULL);
+    for (int i = 1; i <= 70; i++) {
+        fprintf(dofp, "oom-dom-%d.example.com\n", i);
+    }
+    fclose(dofp);
+    g_fail_realloc = 1;
+    assert(cmd_load_domains(tmp_dom_oom) == 1);
+    g_fail_realloc = 0;
+    unlink(tmp_dom_oom);
 
     mock_reset();
     g_fake_max_entries_override = 300;
@@ -2053,6 +2074,151 @@ static void test_domain_validation_atomic_and_diff_reload(void)
     printf("[PASS] test_domain_validation_atomic_and_diff_reload\n");
 }
 
+static void test_hash_set_dedup_and_diff_parity(void)
+{
+    mock_reset();
+
+    /* 1. xdns_parse_ipv4_fast vs inet_pton(AF_INET) parity */
+    const char *ip_cases[] = {
+        "0.0.0.0", "1.2.3.4", "192.168.8.1", "255.255.255.255",
+        "01.2.3.4", "1.02.3.4", "256.0.0.1", "1.2.3", "1.2.3.4.5",
+        "1.2.3.4x", "", "999.999.999.999", ".1.2.3", "1.2.3.", "1..2.3"
+    };
+    for (size_t i = 0; i < sizeof(ip_cases) / sizeof(ip_cases[0]); i++) {
+        struct in_addr ref_in;
+        int ref_ok = (inet_pton(AF_INET, ip_cases[i], &ref_in) == 1);
+        __u32 fast_be = 0;
+        int fast_ok = xdns_parse_ipv4_fast(ip_cases[i], &fast_be);
+        assert(fast_ok == ref_ok);
+        if (ref_ok)
+            assert(fast_be == ref_in.s_addr);
+    }
+
+    /* 2. normalize_domain_and_hash vs normalize_domain + xdns_hash_domain parity */
+    const char *dom_cases[] = {
+        "", "   \n", "  # comment\n", "Example.COM.", "*.Sub-01.Example.COM.",
+        ".LeadingDot.Net", "bad_underscore.com", "*. ", "-bad.com", "a..b.com",
+        "ok.com # trailing comment\n", "two tokens.com"
+    };
+    for (size_t i = 0; i < sizeof(dom_cases) / sizeof(dom_cases[0]); i++) {
+        char norm[256];
+        normalize_domain(dom_cases[i], norm, sizeof(norm));
+        __u64 fused_h = 0;
+        int rc = normalize_domain_and_hash(dom_cases[i], &fused_h);
+        if (norm[0] != '\0') {
+            assert(rc == 1);
+            assert(fused_h == xdns_hash_domain(norm));
+        } else {
+            assert(rc <= 0);
+        }
+    }
+
+    /* 3. cmd_load_ips with >64 unique IPs (including 0.0.0.0) and >64 unique CIDRs (including 0.0.0.0/0) */
+    char tmp_ips[] = "/tmp/xdns_hs_ips_XXXXXX";
+    int ip_fd = mkstemp(tmp_ips);
+    assert(ip_fd >= 0);
+    FILE *fp = fdopen(ip_fd, "w");
+    assert(fp != NULL);
+    fprintf(fp, "# zero key edge cases + duplicates + >64 growth\n");
+    fprintf(fp, "0.0.0.0\n0.0.0.0\n");
+    fprintf(fp, "0.0.0.0/0\n0.0.0.123/0\n");
+    for (int i = 1; i <= 149; i++) {
+        fprintf(fp, "198.18.0.%d\n", i);
+        if (i % 5 == 0)
+            fprintf(fp, "  198.18.0.%d # dup\n", i);
+    }
+    for (int i = 1; i <= 79; i++) {
+        fprintf(fp, "172.16.%d.99/24\n", i);
+        if (i % 4 == 0)
+            fprintf(fp, "172.16.%d.0/24\n", i);
+    }
+    fclose(fp);
+
+    /* Seed stale static IPs, dynamic IP, and stale CIDRs */
+    for (int i = 0; i < 20; i++) {
+        g_ip_map[i].used = 1;
+        g_ip_map[i].key = htonl(0xC7000100U + (__u32)i); /* 199.0.1.i stale static */
+        g_ip_map[i].expire_ts = 0xFFFFFFFFFFFFFFFFULL;
+    }
+    g_ip_map[20].used = 1;
+    g_ip_map[20].key = htonl(0x08080808U); /* dynamic IP: must survive */
+    g_ip_map[20].expire_ts = 77777ULL;
+    for (int i = 0; i < 10; i++) {
+        g_cidr_map[i].used = 1;
+        g_cidr_map[i].key.prefixlen = 24;
+        g_cidr_map[i].key.addr = htonl(0x0A640000U + ((__u32)i << 8)); /* 10.100.i.0/24 stale */
+    }
+
+    assert(cmd_load_ips(tmp_ips) == 0);
+
+    int ip_cnt = 0, saw_zero_ip = 0, saw_dyn = 0, saw_stale_ip = 0;
+    for (int i = 0; i < MOCK_CAP; i++) {
+        if (!g_ip_map[i].used) continue;
+        ip_cnt++;
+        if (g_ip_map[i].key == 0 && g_ip_map[i].expire_ts == 0xFFFFFFFFFFFFFFFFULL) saw_zero_ip = 1;
+        if (g_ip_map[i].key == htonl(0x08080808U) && g_ip_map[i].expire_ts == 77777ULL) saw_dyn = 1;
+        if ((ntohl(g_ip_map[i].key) & 0xFFFFFF00U) == 0xC7000100U) saw_stale_ip = 1;
+    }
+    assert(ip_cnt == 151); /* 0.0.0.0 + 149 static + 1 dynamic */
+    assert(saw_zero_ip && saw_dyn && !saw_stale_ip);
+
+    int cidr_cnt = 0, saw_zero_cidr = 0, saw_stale_cidr = 0;
+    for (int i = 0; i < MOCK_CAP; i++) {
+        if (!g_cidr_map[i].used) continue;
+        cidr_cnt++;
+        if (g_cidr_map[i].key.prefixlen == 0 && g_cidr_map[i].key.addr == 0) saw_zero_cidr = 1;
+        if ((ntohl(g_cidr_map[i].key.addr) & 0xFFFF0000U) == 0x0A640000U) saw_stale_cidr = 1;
+    }
+    assert(cidr_cnt == 80); /* 0.0.0.0/0 + 79 /24 CIDRs */
+    assert(saw_zero_cidr && !saw_stale_cidr);
+    unlink(tmp_ips);
+
+    /* 4. cmd_load_domains & cmd_reload_domains with >64 unique domains + stale pruning */
+    mock_reset();
+    char tmp_doms[] = "/tmp/xdns_hs_doms_XXXXXX";
+    int dom_fd = mkstemp(tmp_doms);
+    assert(dom_fd >= 0);
+    fp = fdopen(dom_fd, "w");
+    assert(fp != NULL);
+    fprintf(fp, "# comment\n\nbad_domain.com\n");
+    for (int i = 0; i < 150; i++) {
+        fprintf(fp, "host-%03d.example.org\n", i);
+        if (i % 7 == 0)
+            fprintf(fp, "*.HOST-%03d.example.org.\n", i);
+    }
+    fclose(fp);
+
+    /* Seed 30 overlapping + 40 stale domains */
+    for (int i = 0; i < 30; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "host-%03d.example.org", i);
+        g_dom_map[i].used = 1;
+        g_dom_map[i].key = xdns_hash_domain(buf);
+        g_dom_map[i].val = 1;
+    }
+    for (int i = 0; i < 40; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "stale-%03d.old.net", i);
+        g_dom_map[30 + i].used = 1;
+        g_dom_map[30 + i].key = xdns_hash_domain(buf);
+        g_dom_map[30 + i].val = 1;
+    }
+
+    g_dom_delete_calls = 0;
+    g_min_active_domains_seen = mock_active_domains_count();
+    assert(cmd_reload_domains(tmp_doms) == 0);
+    assert(g_dom_delete_calls == 40);
+    assert(g_min_active_domains_seen >= 70);
+    assert(mock_active_domains_count() == 150);
+
+    mock_reset();
+    assert(cmd_load_domains(tmp_doms) == 0);
+    assert(mock_active_domains_count() == 150);
+    unlink(tmp_doms);
+
+    printf("[PASS] test_hash_set_dedup_and_diff_parity\n");
+}
+
 int main(void)
 {
     print_abi_summary();
@@ -2061,6 +2227,7 @@ int main(void)
     test_cidr_and_ctl_commands();
     test_domain_validation_atomic_and_diff_reload();
     test_realloc_percpu_and_loop_cap();
+    test_hash_set_dedup_and_diff_parity();
     test_bpf_packet_and_session_flows();
     printf("All xdns-bpf C unit tests passed!\n");
     return 0;

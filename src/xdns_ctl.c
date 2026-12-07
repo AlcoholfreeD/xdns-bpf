@@ -120,7 +120,7 @@ static __u32 bpf_map_max_entries(int fd, __u32 fallback)
     return fallback;
 }
 
-static int xdns_grow_array(void **buf, size_t *cap, size_t elem_size)
+static int xdns_grow_array_min(void **buf, size_t *cap, size_t elem_size, size_t min_cap)
 {
     if (!buf || !cap || elem_size == 0)
         return -1;
@@ -128,6 +128,11 @@ static int xdns_grow_array(void **buf, size_t *cap, size_t elem_size)
     if (old_cap > SIZE_MAX / 2 / elem_size)
         return -1;
     size_t new_cap = old_cap ? old_cap * 2 : 64;
+    if (min_cap > new_cap) {
+        if (min_cap > SIZE_MAX / elem_size)
+            return -1;
+        new_cap = min_cap;
+    }
     if (new_cap > SIZE_MAX / elem_size)
         return -1;
 
@@ -138,6 +143,406 @@ static int xdns_grow_array(void **buf, size_t *cap, size_t elem_size)
     *buf = tmp;
     *cap = new_cap;
     return 0;
+}
+
+static int xdns_grow_array(void **buf, size_t *cap, size_t elem_size)
+{
+    return xdns_grow_array_min(buf, cap, elem_size, 0);
+}
+
+static inline uint32_t xdns_mix32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+static inline uint64_t xdns_mix64(uint64_t x)
+{
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static int xdns_parse_ipv4_fast(const char *s, __u32 *out)
+{
+    if (!s || !out)
+        return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    uint32_t octets[4];
+    for (int i = 0; i < 4; i++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+        if (*p == '0' && p[1] >= '0' && p[1] <= '9')
+            return 0; /* match inet_pton: reject leading zeros */
+        uint32_t val = (uint32_t)(*p++ - '0');
+        if (*p >= '0' && *p <= '9') {
+            val = val * 10U + (uint32_t)(*p++ - '0');
+            if (*p >= '0' && *p <= '9') {
+                val = val * 10U + (uint32_t)(*p++ - '0');
+                if (*p >= '0' && *p <= '9')
+                    return 0;
+            }
+        }
+        if (val > 255U)
+            return 0;
+        octets[i] = val;
+        if (i < 3) {
+            if (*p != '.')
+                return 0;
+            p++;
+        }
+    }
+    if (*p != '\0')
+        return 0;
+    uint32_t host_order = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
+    *out = htonl(host_order);
+    return 1;
+}
+
+static int xdns_next_token63(const char *line, char out[64])
+{
+    if (!line || !out)
+        return 0;
+    const unsigned char *p = (const unsigned char *)line;
+    while (*p && isspace(*p))
+        p++;
+    if (*p == '\0')
+        return 0;
+    size_t n = 0;
+    while (*p && !isspace(*p) && n < 63)
+        out[n++] = (char)*p++;
+    out[n] = '\0';
+    return 1;
+}
+
+/* Open-addressed hash sets (load factor <= 0.5, power-of-2 capacity) */
+struct xdns_u32_set {
+    size_t cap;
+    size_t count;
+    __u32 *keys;
+    uint8_t *used;
+};
+
+static int xdns_u32_set_init(struct xdns_u32_set *s, size_t init_cap)
+{
+    s->cap = init_cap;
+    s->count = 0;
+    s->keys = calloc(init_cap, sizeof(*s->keys));
+    s->used = calloc(init_cap, sizeof(*s->used));
+    if (!s->keys || !s->used) {
+        free(s->keys);
+        free(s->used);
+        s->keys = NULL;
+        s->used = NULL;
+        s->cap = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static void xdns_u32_set_free(struct xdns_u32_set *s)
+{
+    if (!s)
+        return;
+    free(s->keys);
+    free(s->used);
+    s->keys = NULL;
+    s->used = NULL;
+    s->cap = 0;
+    s->count = 0;
+}
+
+static int xdns_u32_set_contains(const struct xdns_u32_set *s, __u32 key)
+{
+    if (!s || !s->used || s->cap == 0)
+        return 0;
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)xdns_mix32(key) & mask;
+    for (size_t step = 0; step < s->cap; step++) {
+        if (!s->used[idx])
+            return 0;
+        if (s->keys[idx] == key)
+            return 1;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+static int xdns_u32_set_rehash(struct xdns_u32_set *s, size_t new_cap)
+{
+    if (new_cap == 0 || new_cap > SIZE_MAX / sizeof(*s->keys))
+        return -1;
+    __u32 *nkeys = calloc(new_cap, sizeof(*nkeys));
+    uint8_t *nused = calloc(new_cap, sizeof(*nused));
+    if (!nkeys || !nused) {
+        free(nkeys);
+        free(nused);
+        return -1;
+    }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < s->cap; i++) {
+        if (!s->used[i])
+            continue;
+        size_t idx = (size_t)xdns_mix32(s->keys[i]) & mask;
+        while (nused[idx])
+            idx = (idx + 1) & mask;
+        nused[idx] = 1;
+        nkeys[idx] = s->keys[i];
+    }
+    free(s->keys);
+    free(s->used);
+    s->keys = nkeys;
+    s->used = nused;
+    s->cap = new_cap;
+    return 0;
+}
+
+static int xdns_u32_set_insert(struct xdns_u32_set *s, __u32 key)
+{
+    if ((s->count + 1) * 2 > s->cap) {
+        if (s->cap > SIZE_MAX / 2)
+            return -1;
+        if (xdns_u32_set_rehash(s, s->cap * 2) != 0)
+            return -1;
+    }
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)xdns_mix32(key) & mask;
+    for (size_t step = 0; step < s->cap; step++) {
+        if (!s->used[idx]) {
+            s->used[idx] = 1;
+            s->keys[idx] = key;
+            s->count++;
+            return 1;
+        }
+        if (s->keys[idx] == key)
+            return 0;
+        idx = (idx + 1) & mask;
+    }
+    return -1;
+}
+
+struct xdns_cidr_set {
+    size_t cap;
+    size_t count;
+    struct xdns_cidr_key *keys;
+    uint8_t *used;
+};
+
+static inline uint64_t xdns_cidr_pack(const struct xdns_cidr_key *k)
+{
+    return ((uint64_t)k->prefixlen << 32) | (uint64_t)k->addr;
+}
+
+static int xdns_cidr_set_init(struct xdns_cidr_set *s, size_t init_cap)
+{
+    s->cap = init_cap;
+    s->count = 0;
+    s->keys = calloc(init_cap, sizeof(*s->keys));
+    s->used = calloc(init_cap, sizeof(*s->used));
+    if (!s->keys || !s->used) {
+        free(s->keys);
+        free(s->used);
+        s->keys = NULL;
+        s->used = NULL;
+        s->cap = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static void xdns_cidr_set_free(struct xdns_cidr_set *s)
+{
+    if (!s)
+        return;
+    free(s->keys);
+    free(s->used);
+    s->keys = NULL;
+    s->used = NULL;
+    s->cap = 0;
+    s->count = 0;
+}
+
+static int xdns_cidr_set_contains(const struct xdns_cidr_set *s, const struct xdns_cidr_key *key)
+{
+    if (!s || !s->used || s->cap == 0)
+        return 0;
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)xdns_mix64(xdns_cidr_pack(key)) & mask;
+    for (size_t step = 0; step < s->cap; step++) {
+        if (!s->used[idx])
+            return 0;
+        if (s->keys[idx].prefixlen == key->prefixlen && s->keys[idx].addr == key->addr)
+            return 1;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+static int xdns_cidr_set_rehash(struct xdns_cidr_set *s, size_t new_cap)
+{
+    if (new_cap == 0 || new_cap > SIZE_MAX / sizeof(*s->keys))
+        return -1;
+    struct xdns_cidr_key *nkeys = calloc(new_cap, sizeof(*nkeys));
+    uint8_t *nused = calloc(new_cap, sizeof(*nused));
+    if (!nkeys || !nused) {
+        free(nkeys);
+        free(nused);
+        return -1;
+    }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < s->cap; i++) {
+        if (!s->used[i])
+            continue;
+        size_t idx = (size_t)xdns_mix64(xdns_cidr_pack(&s->keys[i])) & mask;
+        while (nused[idx])
+            idx = (idx + 1) & mask;
+        nused[idx] = 1;
+        nkeys[idx] = s->keys[i];
+    }
+    free(s->keys);
+    free(s->used);
+    s->keys = nkeys;
+    s->used = nused;
+    s->cap = new_cap;
+    return 0;
+}
+
+static int xdns_cidr_set_insert(struct xdns_cidr_set *s, const struct xdns_cidr_key *key)
+{
+    if ((s->count + 1) * 2 > s->cap) {
+        if (s->cap > SIZE_MAX / 2)
+            return -1;
+        if (xdns_cidr_set_rehash(s, s->cap * 2) != 0)
+            return -1;
+    }
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)xdns_mix64(xdns_cidr_pack(key)) & mask;
+    for (size_t step = 0; step < s->cap; step++) {
+        if (!s->used[idx]) {
+            s->used[idx] = 1;
+            s->keys[idx] = *key;
+            s->count++;
+            return 1;
+        }
+        if (s->keys[idx].prefixlen == key->prefixlen && s->keys[idx].addr == key->addr)
+            return 0;
+        idx = (idx + 1) & mask;
+    }
+    return -1;
+}
+
+struct xdns_u64_set {
+    size_t cap;
+    size_t count;
+    __u64 *keys;
+    uint8_t has_zero;
+};
+
+static int xdns_u64_set_init(struct xdns_u64_set *s, size_t init_cap)
+{
+    s->cap = init_cap;
+    s->count = 0;
+    s->has_zero = 0;
+    s->keys = calloc(init_cap, sizeof(*s->keys));
+    if (!s->keys) {
+        s->cap = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static void xdns_u64_set_free(struct xdns_u64_set *s)
+{
+    if (!s)
+        return;
+    free(s->keys);
+    s->keys = NULL;
+    s->cap = 0;
+    s->count = 0;
+    s->has_zero = 0;
+}
+
+static inline int xdns_u64_set_contains(const struct xdns_u64_set *s, __u64 key)
+{
+    if (!s)
+        return 0;
+    if (key == 0)
+        return s->has_zero ? 1 : 0;
+    if (!s->keys || s->cap == 0)
+        return 0;
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)xdns_mix64(key) & mask;
+    const __u64 *keys = s->keys;
+    for (size_t step = 0; step < s->cap; step++) {
+        __u64 cur = keys[idx];
+        if (cur == 0)
+            return 0;
+        if (cur == key)
+            return 1;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+static int xdns_u64_set_rehash(struct xdns_u64_set *s, size_t new_cap)
+{
+    if (new_cap == 0 || new_cap > SIZE_MAX / sizeof(*s->keys))
+        return -1;
+    __u64 *nkeys = calloc(new_cap, sizeof(*nkeys));
+    if (!nkeys)
+        return -1;
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < s->cap; i++) {
+        __u64 k = s->keys[i];
+        if (k == 0)
+            continue;
+        size_t idx = (size_t)xdns_mix64(k) & mask;
+        while (nkeys[idx] != 0)
+            idx = (idx + 1) & mask;
+        nkeys[idx] = k;
+    }
+    free(s->keys);
+    s->keys = nkeys;
+    s->cap = new_cap;
+    return 0;
+}
+
+static inline int xdns_u64_set_insert(struct xdns_u64_set *s, __u64 key)
+{
+    if (key == 0) {
+        if (s->has_zero)
+            return 0;
+        s->has_zero = 1;
+        return 1;
+    }
+    if ((s->count + 1) * 2 > s->cap) {
+        if (s->cap > SIZE_MAX / 2)
+            return -1;
+        if (xdns_u64_set_rehash(s, s->cap * 2) != 0)
+            return -1;
+    }
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)xdns_mix64(key) & mask;
+    __u64 *keys = s->keys;
+    for (size_t step = 0; step < s->cap; step++) {
+        __u64 cur = keys[idx];
+        if (cur == 0) {
+            keys[idx] = key;
+            s->count++;
+            return 1;
+        }
+        if (cur == key)
+            return 0;
+        idx = (idx + 1) & mask;
+    }
+    return -1;
 }
 
 static long xdns_parse_cpu_possible(const char *cpulist)
@@ -351,13 +756,151 @@ static const char *get_default_ips_path(const char *user_file)
     return "static_ips.txt";
 }
 
-static int is_blank_or_comment_line(const char *line)
+static size_t xdns_est_pow2_cap(FILE *fp, size_t min_cap, size_t bytes_per_line, size_t max_cap)
 {
-    if (!line)
-        return 1;
-    while (*line == ' ' || *line == '\t')
-        line++;
-    return (*line == '\0' || *line == '\r' || *line == '\n' || *line == '#');
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || st.st_size <= 0)
+        return min_cap;
+    size_t est_entries = (size_t)st.st_size / (bytes_per_line ? bytes_per_line : 16U);
+    size_t target = est_entries * 2U + 16U;
+    size_t cap = min_cap;
+    while (cap < target && cap < max_cap)
+        cap <<= 1;
+    return cap;
+}
+
+/* Lookup table for single-pass RFC 1035 domain validation & lowercase FNV-1a:
+ *   '0'..'9', 'a'..'z' -> lowercase ASCII value (>= '0')
+ *   'A'..'Z'           -> lowercase ASCII value ('a'..'z', >= '0')
+ *   '.'                -> '.' (46)
+ *   '-'                -> '-' (45)
+ *   ' ', '\t', '\r', '\n', '#', '\0' -> 1 (token terminator)
+ *   all other bytes    -> 0 (invalid)
+ */
+static const uint8_t xdns_dom_lut[256] = {
+    [0] = 1, ['\t'] = 1, ['\n'] = 1, ['\r'] = 1, [' '] = 1, ['#'] = 1,
+    ['-'] = '-', ['.'] = '.',
+    ['0'] = '0', ['1'] = '1', ['2'] = '2', ['3'] = '3', ['4'] = '4',
+    ['5'] = '5', ['6'] = '6', ['7'] = '7', ['8'] = '8', ['9'] = '9',
+    ['A'] = 'a', ['B'] = 'b', ['C'] = 'c', ['D'] = 'd', ['E'] = 'e',
+    ['F'] = 'f', ['G'] = 'g', ['H'] = 'h', ['I'] = 'i', ['J'] = 'j',
+    ['K'] = 'k', ['L'] = 'l', ['M'] = 'm', ['N'] = 'n', ['O'] = 'o',
+    ['P'] = 'p', ['Q'] = 'q', ['R'] = 'r', ['S'] = 's', ['T'] = 't',
+    ['U'] = 'u', ['V'] = 'v', ['W'] = 'w', ['X'] = 'x', ['Y'] = 'y',
+    ['Z'] = 'z',
+    ['a'] = 'a', ['b'] = 'b', ['c'] = 'c', ['d'] = 'd', ['e'] = 'e',
+    ['f'] = 'f', ['g'] = 'g', ['h'] = 'h', ['i'] = 'i', ['j'] = 'j',
+    ['k'] = 'k', ['l'] = 'l', ['m'] = 'm', ['n'] = 'n', ['o'] = 'o',
+    ['p'] = 'p', ['q'] = 'q', ['r'] = 'r', ['s'] = 's', ['t'] = 't',
+    ['u'] = 'u', ['v'] = 'v', ['w'] = 'w', ['x'] = 'x', ['y'] = 'y',
+    ['z'] = 'z',
+};
+
+static inline const char *xdns_skip_to_next_line(const char *p, const char *limit)
+{
+    const char *nl = memchr(p, '\n', (size_t)(limit - p));
+    return nl ? (nl + 1) : limit;
+}
+
+static inline int normalize_domain_and_hash_line(const char **pp, const char *limit, __u64 *hash_out)
+{
+    const char *p = *pp;
+
+    while (p < limit && (*p == ' ' || *p == '\t'))
+        p++;
+    if (p >= limit) {
+        *pp = limit;
+        return 0;
+    }
+    if (*p == '\n') {
+        *pp = p + 1;
+        return 0;
+    }
+    if (*p == '\r' || *p == '#' || *p == '\0') {
+        *pp = xdns_skip_to_next_line(p, limit);
+        return 0;
+    }
+
+    if (*p == '*') {
+        if (p + 1 < limit && p[1] == '.')
+            p += 2;
+    } else if (*p == '.') {
+        p += 1;
+    }
+
+    const char *tok_start = p;
+    const char *label_start = p;
+    __u64 hash = XDNS_FNV1A_64_OFFSET;
+    __u64 hash_before_dot = 0;
+
+    for (; p < limit; p++) {
+        uint8_t v = xdns_dom_lut[(unsigned char)*p];
+        if (v >= '0') {
+            hash ^= v;
+            hash *= XDNS_FNV1A_64_PRIME;
+        } else if (v == '.') {
+            size_t llen = (size_t)(p - label_start);
+            if (llen == 0 || llen > 63 || p[-1] == '-') {
+                *pp = xdns_skip_to_next_line(p, limit);
+                return -1;
+            }
+            hash_before_dot = hash;
+            hash ^= '.';
+            hash *= XDNS_FNV1A_64_PRIME;
+            label_start = p + 1;
+        } else if (v == '-') {
+            if (p == label_start) {
+                *pp = xdns_skip_to_next_line(p, limit);
+                return -1;
+            }
+            hash ^= '-';
+            hash *= XDNS_FNV1A_64_PRIME;
+        } else if (v == 1) {
+            break;
+        } else {
+            *pp = xdns_skip_to_next_line(p, limit);
+            return -1;
+        }
+    }
+
+    size_t tok_len = (size_t)(p - tok_start);
+    size_t last_llen = (size_t)(p - label_start);
+
+    if (p < limit && *p == '\n') {
+        *pp = p + 1;
+    } else {
+        const char *tail = p;
+        while (tail < limit && (*tail == ' ' || *tail == '\t'))
+            tail++;
+        if (tail < limit && *tail != '\r' && *tail != '\n' && *tail != '#' && *tail != '\0') {
+            *pp = xdns_skip_to_next_line(tail, limit);
+            return -1;
+        }
+        *pp = (tail < limit && *tail == '\n') ? (tail + 1) : xdns_skip_to_next_line(tail, limit);
+    }
+
+    if (tok_len == 0)
+        return -1;
+    if (last_llen == 0) {
+        hash = hash_before_dot;
+        tok_len--;
+    } else if (last_llen > 63 || p[-1] == '-') {
+        return -1;
+    }
+    if (tok_len == 0 || tok_len > 253)
+        return -1;
+
+    *hash_out = hash;
+    return 1;
+}
+
+static inline int normalize_domain_and_hash(const char *in, __u64 *hash_out)
+{
+    if (!in)
+        return 0;
+    const char *p = in;
+    const char *limit = in + strlen(in);
+    return normalize_domain_and_hash_line(&p, limit, hash_out);
 }
 
 /* Normalize and strictly validate an RFC 1035 domain name:
@@ -702,6 +1245,16 @@ static int cmd_del_domain(const char *domain, const char *file)
     return 0;
 }
 
+static __u64 xdns_calc_expire_ts(__u64 now_ns, long ttl_sec)
+{
+    if (ttl_sec <= 0)
+        return UINT64_MAX;
+    if (now_ns >= UINT64_MAX - 1ULL ||
+        (__u64)ttl_sec >= (UINT64_MAX - 1ULL - now_ns) / 1000000000ULL)
+        return UINT64_MAX - 1ULL;
+    return now_ns + (__u64)ttl_sec * 1000000000ULL;
+}
+
 static int cmd_add_ip(const char *ip_str, const char *ttl_str, const char *file)
 {
     const char *slash = strchr(ip_str, '/');
@@ -811,7 +1364,7 @@ static int cmd_add_ip(const char *ip_str, const char *ttl_str, const char *file)
             return 1;
         }
         if (ttl_sec > 0) {
-            expire_ts = now_ns + (__u64)ttl_sec * 1000000000ULL;
+            expire_ts = xdns_calc_expire_ts(now_ns, ttl_sec);
         }
     }
 
@@ -1000,15 +1553,23 @@ static int cmd_load_ips(const char *file)
     if (!fp) {
         return 0;
     }
+    (void)setvbuf(fp, NULL, _IOFBF, 65536);
 
+    size_t ip_ht_cap = xdns_est_pow2_cap(fp, 128, 12, 262144);
     size_t file_cap = 64;
     __u32 *file_ips = malloc(file_cap * sizeof(__u32));
     size_t cidr_cap = 64;
     struct xdns_cidr_key *file_cidrs = malloc(cidr_cap * sizeof(*file_cidrs));
-    if (!file_ips || !file_cidrs) {
+    struct xdns_u32_set ip_set = {0};
+    struct xdns_cidr_set cidr_set = {0};
+    if (!file_ips || !file_cidrs ||
+        xdns_u32_set_init(&ip_set, ip_ht_cap) != 0 ||
+        xdns_cidr_set_init(&cidr_set, 128) != 0) {
         fclose(fp);
         free(file_ips);
         free(file_cidrs);
+        xdns_u32_set_free(&ip_set);
+        xdns_cidr_set_free(&cidr_set);
         return 1;
     }
     size_t file_count = 0;
@@ -1017,51 +1578,42 @@ static int cmd_load_ips(const char *file)
     char line[256];
     while (fgets(line, sizeof(line), fp)) {
         char ip_str[64];
-        if (sscanf(line, "%63s", ip_str) != 1 || ip_str[0] == '#' || ip_str[0] == '\0')
+        if (!xdns_next_token63(line, ip_str) || ip_str[0] == '#' || ip_str[0] == '\0')
             continue;
         if (strchr(ip_str, '/')) {
             struct xdns_cidr_key ckey;
             if (xdns_parse_cidr(ip_str, &ckey, NULL, 0) == 0) {
-                int dup = 0;
-                for (size_t i = 0; i < cidr_count; i++) {
-                    if (file_cidrs[i].prefixlen == ckey.prefixlen &&
-                        file_cidrs[i].addr == ckey.addr) {
-                        dup = 1;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    if (cidr_count >= cidr_cap &&
-                        xdns_grow_array((void **)&file_cidrs, &cidr_cap, sizeof(*file_cidrs)) != 0) {
-                        fclose(fp);
-                        free(file_ips);
-                        free(file_cidrs);
-                        return 1;
-                    }
-                    file_cidrs[cidr_count++] = ckey;
-                }
-            }
-            continue;
-        }
-        struct in_addr in;
-        if (inet_pton(AF_INET, ip_str, &in) == 1) {
-            int dup = 0;
-            for (size_t i = 0; i < file_count; i++) {
-                if (file_ips[i] == in.s_addr) {
-                    dup = 1;
-                    break;
-                }
-            }
-            if (!dup) {
-                if (file_count >= file_cap &&
-                    xdns_grow_array((void **)&file_ips, &file_cap, sizeof(__u32)) != 0) {
+                int ins = xdns_cidr_set_insert(&cidr_set, &ckey);
+                if (ins < 0 ||
+                    (ins > 0 && cidr_count >= cidr_cap &&
+                     xdns_grow_array((void **)&file_cidrs, &cidr_cap, sizeof(*file_cidrs)) != 0)) {
                     fclose(fp);
                     free(file_ips);
                     free(file_cidrs);
+                    xdns_u32_set_free(&ip_set);
+                    xdns_cidr_set_free(&cidr_set);
                     return 1;
                 }
-                file_ips[file_count++] = in.s_addr;
+                if (ins > 0)
+                    file_cidrs[cidr_count++] = ckey;
             }
+            continue;
+        }
+        __u32 addr_be = 0;
+        if (xdns_parse_ipv4_fast(ip_str, &addr_be)) {
+            int ins = xdns_u32_set_insert(&ip_set, addr_be);
+            if (ins < 0 ||
+                (ins > 0 && file_count >= file_cap &&
+                 xdns_grow_array((void **)&file_ips, &file_cap, sizeof(__u32)) != 0)) {
+                fclose(fp);
+                free(file_ips);
+                free(file_cidrs);
+                xdns_u32_set_free(&ip_set);
+                xdns_cidr_set_free(&cidr_set);
+                return 1;
+            }
+            if (ins > 0)
+                file_ips[file_count++] = addr_be;
         }
     }
     fclose(fp);
@@ -1070,6 +1622,8 @@ static int cmd_load_ips(const char *file)
     if (fd < 0) {
         free(file_ips);
         free(file_cidrs);
+        xdns_u32_set_free(&ip_set);
+        xdns_cidr_set_free(&cidr_set);
         return 1;
     }
     int nfd = bpf_open_map("xdns_ip_name");
@@ -1082,6 +1636,8 @@ static int cmd_load_ips(const char *file)
     if (!stale_ips) {
         free(file_ips);
         free(file_cidrs);
+        xdns_u32_set_free(&ip_set);
+        xdns_cidr_set_free(&cidr_set);
         close(fd);
         if (nfd >= 0) close(nfd);
         if (tfd >= 0) close(tfd);
@@ -1104,19 +1660,14 @@ static int cmd_load_ips(const char *file)
             }
         }
         if (is_static) {
-            int in_file = 0;
-            for (size_t i = 0; i < file_count; i++) {
-                if (file_ips[i] == next_key) {
-                    in_file = 1;
-                    break;
-                }
-            }
-            if (!in_file) {
+            if (!xdns_u32_set_contains(&ip_set, next_key)) {
                 if (stale_count >= stale_cap &&
                     xdns_grow_array((void **)&stale_ips, &stale_cap, sizeof(__u32)) != 0) {
                     free(stale_ips);
                     free(file_ips);
                     free(file_cidrs);
+                    xdns_u32_set_free(&ip_set);
+                    xdns_cidr_set_free(&cidr_set);
                     close(fd);
                     if (nfd >= 0) close(nfd);
                     if (tfd >= 0) close(tfd);
@@ -1129,6 +1680,7 @@ static int cmd_load_ips(const char *file)
         key = next_key;
         cur_key = &key;
     }
+    xdns_u32_set_free(&ip_set);
 
     int removed = 0;
     for (size_t i = 0; i < stale_count; i++) {
@@ -1165,6 +1717,7 @@ static int cmd_load_ips(const char *file)
         struct xdns_cidr_key *stale_cidrs = malloc(stale_cidr_cap * sizeof(*stale_cidrs));
         if (!stale_cidrs) {
             free(file_cidrs);
+            xdns_cidr_set_free(&cidr_set);
             close(cfd);
             close(fd);
             if (nfd >= 0) close(nfd);
@@ -1178,19 +1731,12 @@ static int cmd_load_ips(const char *file)
         __u32 max_cidr_entries = bpf_map_max_entries(cfd, XDNS_DEFAULT_MAX_CIDRS);
 
         for (__u32 iter = 0; iter < max_cidr_entries && bpf_map_get_next_key(cfd, ccur, &cnext) == 0; iter++) {
-            int in_file = 0;
-            for (size_t i = 0; i < cidr_count; i++) {
-                if (file_cidrs[i].prefixlen == cnext.prefixlen &&
-                    file_cidrs[i].addr == cnext.addr) {
-                    in_file = 1;
-                    break;
-                }
-            }
-            if (!in_file) {
+            if (!xdns_cidr_set_contains(&cidr_set, &cnext)) {
                 if (stale_cidr_count >= stale_cidr_cap &&
                     xdns_grow_array((void **)&stale_cidrs, &stale_cidr_cap, sizeof(*stale_cidrs)) != 0) {
                     free(stale_cidrs);
                     free(file_cidrs);
+                    xdns_cidr_set_free(&cidr_set);
                     close(cfd);
                     close(fd);
                     if (nfd >= 0) close(nfd);
@@ -1202,6 +1748,7 @@ static int cmd_load_ips(const char *file)
             ckey = cnext;
             ccur = &ckey;
         }
+        xdns_cidr_set_free(&cidr_set);
 
         for (size_t i = 0; i < stale_cidr_count; i++) {
             if (bpf_map_delete(cfd, &stale_cidrs[i]) == 0)
@@ -1215,8 +1762,11 @@ static int cmd_load_ips(const char *file)
                 cidrs_loaded++;
         }
         close(cfd);
-    } else if (cidr_count > 0) {
-        fprintf(stderr, "Warning: xdns_cidr_set map unavailable; skipped %zu CIDR rules\n", cidr_count);
+    } else {
+        xdns_cidr_set_free(&cidr_set);
+        if (cidr_count > 0) {
+            fprintf(stderr, "Warning: xdns_cidr_set map unavailable; skipped %zu CIDR rules\n", cidr_count);
+        }
     }
     free(file_cidrs);
 
@@ -1229,52 +1779,123 @@ static int cmd_load_ips(const char *file)
     return 0;
 }
 
-static int parse_domains_file_hashes(const char *file, __u64 **out_hashes, size_t *out_count)
+static int parse_domains_file_hashes_with_set(const char *file, __u64 **out_hashes,
+                                              size_t *out_count, struct xdns_u64_set *out_set)
 {
     FILE *fp = fopen(file, "r");
     if (!fp) {
         perror("Failed to open domains file");
         return 1;
     }
+    (void)setvbuf(fp, NULL, _IONBF, 0);
 
+    size_t dom_ht_cap = xdns_est_pow2_cap(fp, 128, 20, 262144);
+    size_t est_arr_cap = dom_ht_cap / 2;
     size_t cap = 64;
     __u64 *hashes = malloc(cap * sizeof(__u64));
-    if (!hashes) {
+    struct xdns_u64_set seen = {0};
+    if (!hashes || xdns_u64_set_init(&seen, dom_ht_cap) != 0) {
+        free(hashes);
+        xdns_u64_set_free(&seen);
         fclose(fp);
         return 1;
     }
     size_t count = 0;
 
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        if (is_blank_or_comment_line(line))
-            continue;
-        char norm[256];
-        normalize_domain(line, norm, sizeof(norm));
-        if (norm[0] == '\0') {
-            fprintf(stderr, "Warning: Skipping invalid domain entry in %s\n", file);
-            continue;
+    char chunk[65536];
+    size_t carry = 0;
+    int skip_long_line = 0;
+
+    for (;;) {
+        size_t nread = fread(chunk + carry, 1, sizeof(chunk) - carry, fp);
+        size_t avail = carry + nread;
+        int eof = (nread == 0);
+        if (avail == 0)
+            break;
+
+        const char *p = chunk;
+        const char *end = chunk + avail;
+
+        if (skip_long_line) {
+            const char *nl = memchr(p, '\n', (size_t)(end - p));
+            if (!nl) {
+                carry = 0;
+                if (eof)
+                    break;
+                continue;
+            }
+            p = nl + 1;
+            skip_long_line = 0;
         }
-        __u64 h = xdns_hash_domain(norm);
-        int dup = 0;
-        for (size_t i = 0; i < count; i++) {
-            if (hashes[i] == h) {
-                dup = 1;
-                break;
+
+        const char *limit = end;
+        if (!eof) {
+            const char *q = end;
+            while (q > p && q[-1] != '\n')
+                q--;
+            if (q > p) {
+                limit = q;
+            } else if ((size_t)(end - p) == sizeof(chunk)) {
+                __u64 h = 0;
+                int rc = normalize_domain_and_hash_line(&p, end, &h);
+                if (rc < 0) {
+                    fprintf(stderr, "Warning: Skipping invalid domain entry in %s\n", file);
+                } else if (rc > 0) {
+                    int ins = xdns_u64_set_insert(&seen, h);
+                    if (ins < 0 ||
+                        (ins > 0 && count >= cap &&
+                         xdns_grow_array_min((void **)&hashes, &cap, sizeof(__u64), est_arr_cap) != 0)) {
+                        free(hashes);
+                        xdns_u64_set_free(&seen);
+                        fclose(fp);
+                        return 1;
+                    }
+                    if (ins > 0)
+                        hashes[count++] = h;
+                }
+                carry = 0;
+                skip_long_line = 1;
+                continue;
+            } else {
+                carry = (size_t)(end - p);
+                if (p != chunk && carry > 0)
+                    memmove(chunk, p, carry);
+                continue;
             }
         }
-        if (!dup) {
-            if (count >= cap && xdns_grow_array((void **)&hashes, &cap, sizeof(__u64)) != 0) {
+
+        while (p < limit) {
+            __u64 h = 0;
+            int rc = normalize_domain_and_hash_line(&p, limit, &h);
+            if (rc == 0)
+                continue;
+            if (rc < 0) {
+                fprintf(stderr, "Warning: Skipping invalid domain entry in %s\n", file);
+                continue;
+            }
+            int ins = xdns_u64_set_insert(&seen, h);
+            if (ins < 0 ||
+                (ins > 0 && count >= cap &&
+                 xdns_grow_array_min((void **)&hashes, &cap, sizeof(__u64), est_arr_cap) != 0)) {
                 free(hashes);
+                xdns_u64_set_free(&seen);
                 fclose(fp);
                 return 1;
             }
-            hashes[count++] = h;
+            if (ins > 0)
+                hashes[count++] = h;
         }
+
+        carry = (size_t)(end - limit);
+        if (carry > 0)
+            memmove(chunk, limit, carry);
+        if (eof)
+            break;
     }
 
     if (ferror(fp)) {
         free(hashes);
+        xdns_u64_set_free(&seen);
         fclose(fp);
         return 1;
     }
@@ -1282,7 +1903,16 @@ static int parse_domains_file_hashes(const char *file, __u64 **out_hashes, size_
 
     *out_hashes = hashes;
     *out_count = count;
+    if (out_set)
+        *out_set = seen;
+    else
+        xdns_u64_set_free(&seen);
     return 0;
+}
+
+static int parse_domains_file_hashes(const char *file, __u64 **out_hashes, size_t *out_count)
+{
+    return parse_domains_file_hashes_with_set(file, out_hashes, out_count, NULL);
 }
 
 static int cmd_load_domains(const char *file)
@@ -1389,12 +2019,14 @@ static int cmd_reload_domains(const char *file)
     /* 1. Validate & parse target file BEFORE opening or mutating live BPF maps */
     __u64 *desired = NULL;
     size_t desired_count = 0;
-    if (parse_domains_file_hashes(path, &desired, &desired_count) != 0)
+    struct xdns_u64_set desired_set = {0};
+    if (parse_domains_file_hashes_with_set(path, &desired, &desired_count, &desired_set) != 0)
         return 1;
 
     int fd = bpf_open_map("xdns_domains");
     if (fd < 0) {
         free(desired);
+        xdns_u64_set_free(&desired_set);
         perror("Failed to open xdns_domains map");
         return 1;
     }
@@ -1406,17 +2038,19 @@ static int cmd_reload_domains(const char *file)
         if (bpf_map_update(fd, &desired[i], &val, BPF_ANY) != 0) {
             perror("Failed to update xdns_domains map");
             free(desired);
+            xdns_u64_set_free(&desired_set);
             close(fd);
             return 1;
         }
         loaded++;
     }
+    free(desired);
 
-    /* 3. Collect stale keys not present in desired[], bounded by max_entries */
+    /* 3. Collect stale keys not present in desired_set, bounded by max_entries */
     size_t stale_cap = 64;
     __u64 *stale = malloc(stale_cap * sizeof(__u64));
     if (!stale) {
-        free(desired);
+        xdns_u64_set_free(&desired_set);
         close(fd);
         return 1;
     }
@@ -1427,18 +2061,11 @@ static int cmd_reload_domains(const char *file)
     __u32 max_entries = bpf_map_max_entries(fd, XDNS_DEFAULT_MAX_DOMAINS);
 
     for (__u32 iter = 0; iter < max_entries && bpf_map_get_next_key(fd, cur_key, &next_key) == 0; iter++) {
-        int keep = 0;
-        for (size_t i = 0; i < desired_count; i++) {
-            if (desired[i] == next_key) {
-                keep = 1;
-                break;
-            }
-        }
-        if (!keep) {
+        if (!xdns_u64_set_contains(&desired_set, next_key)) {
             if (stale_count >= stale_cap &&
                 xdns_grow_array((void **)&stale, &stale_cap, sizeof(__u64)) != 0) {
                 free(stale);
-                free(desired);
+                xdns_u64_set_free(&desired_set);
                 close(fd);
                 return 1;
             }
@@ -1447,7 +2074,7 @@ static int cmd_reload_domains(const char *file)
         key = next_key;
         cur_key = &key;
     }
-    free(desired);
+    xdns_u64_set_free(&desired_set);
 
     /* 4. Prune only stale keys */
     int removed = 0;
@@ -1535,6 +2162,17 @@ struct name_ent {
     char name[256];
 };
 
+static int name_ent_cmp(const void *a, const void *b)
+{
+    const struct name_ent *ea = (const struct name_ent *)a;
+    const struct name_ent *eb = (const struct name_ent *)b;
+    if (ea->hash < eb->hash)
+        return -1;
+    if (ea->hash > eb->hash)
+        return 1;
+    return strcmp(ea->name, eb->name);
+}
+
 static int load_name_table(struct name_ent **out, int *nout)
 {
     *out = NULL;
@@ -1544,7 +2182,7 @@ static int load_name_table(struct name_ent **out, int *nout)
         return 0;
     struct name_ent *tab = NULL;
     size_t n = 0, cap = 0;
-    char line[256];
+    char line[512];
     while (fgets(line, sizeof(line), fp)) {
         char norm[256];
         normalize_domain(line, norm, sizeof(norm));
@@ -1555,10 +2193,13 @@ static int load_name_table(struct name_ent **out, int *nout)
                 break;
         }
         tab[n].hash = xdns_hash_domain(norm);
-        snprintf(tab[n].name, sizeof(tab[n].name), "%s", norm);
+        size_t len = strlen(norm);
+        memcpy(tab[n].name, norm, len + 1);
         n++;
     }
     fclose(fp);
+    if (n > 1)
+        qsort(tab, n, sizeof(*tab), name_ent_cmp);
     *out = tab;
     *nout = (int)n;
     return (int)n;
@@ -1568,10 +2209,19 @@ static const char *lookup_name(struct name_ent *tab, int n, __u64 hash)
 {
     if (hash == xdns_hash_domain("[static]"))
         return "[static]";
-    for (int i = 0; i < n; i++) {
-        if (tab[i].hash == hash)
-            return tab[i].name;
+    if (!tab || n <= 0)
+        return NULL;
+    size_t lo = 0;
+    size_t hi = (size_t)n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (tab[mid].hash < hash)
+            lo = mid + 1;
+        else
+            hi = mid;
     }
+    if (lo < (size_t)n && tab[lo].hash == hash)
+        return tab[lo].name;
     return NULL;
 }
 
@@ -1712,7 +2362,10 @@ static unsigned int session_rate_bps(const struct xdns_tcp_session_val *v, unsig
     } else {
         return 0;
     }
-    return (unsigned int)((prev * remain + cur * elapsed) * 8 / (slot * slot));
+    unsigned long long bps = (prev * remain + cur * elapsed) * 8ULL / (slot * slot);
+    if (bps > UINT_MAX)
+        return UINT_MAX;
+    return (unsigned int)bps;
 }
 
 static int cmd_list_sessions(void)
@@ -1862,8 +2515,11 @@ static void read_ifname(char *out, size_t outlen)
     char buf[64];
     if (fgets(buf, sizeof(buf), fp)) {
         buf[strcspn(buf, "\r\n")] = '\0';
-        if (ifname_ok(buf))
-            snprintf(out, outlen, "%s", buf);
+        if (ifname_ok(buf)) {
+            size_t len = strlen(buf);
+            if (len < outlen)
+                memcpy(out, buf, len + 1);
+        }
     }
     pclose(fp);
 }

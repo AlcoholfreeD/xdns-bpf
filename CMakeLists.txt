@@ -59,6 +59,13 @@ if (BUILD_TESTING)
     target_compile_options(test_xdns PRIVATE -Wall -Wextra -Werror)
     add_test(NAME xdns COMMAND test_xdns)
 
+    add_executable(prop_xdns tests/prop_xdns.c)
+    target_compile_options(prop_xdns PRIVATE -Wall -Wextra -Werror ${XDNS_MODE_DEF})
+    add_test(NAME prop_xdns COMMAND prop_xdns)
+
+    add_executable(bench_xdns tests/bench_xdns.c)
+    target_compile_options(bench_xdns PRIVATE -Wall -Wextra -Werror)
+
     find_program(PYTHON3_EXECUTABLE python3 REQUIRED)
     add_test(NAME invariants COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_invariants.py)
 endif()
